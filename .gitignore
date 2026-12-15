@@ -23,3 +23,15 @@ storage/uploads/*
 Thumbs.db
 .vscode/
 .idea/
+
+.env
+storage/slides/
+storage/temp/
+*.tsbuildinfo
+*.db-*
+*.sqlite*
+*.traineddata
+
+.venv*/
+storage/models/
+*.gguf

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import shutil
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import urlparse
 
 from app.services.providers.base import BaseVideoProvider
@@ -20,8 +20,13 @@ PROVIDERS: list[BaseVideoProvider] = [
 def get_provider(url: str) -> BaseVideoProvider:
     """Find the appropriate provider for a given URL."""
     cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.username is not None or "\\" in cleaned or any(ord(c) < 32 for c in cleaned):
+        raise ValueError("Invalid public media URL.")
     for provider in PROVIDERS:
         if provider.can_handle(cleaned):
+            if provider.name != "direct" and parsed.port not in (None, 80, 443):
+                raise ValueError("Unexpected platform port.")
             return provider
     raise ValueError(
         f"No supported provider found for URL '{url}'. "
@@ -66,7 +71,7 @@ def get_system_capabilities() -> dict[str, Any]:
 
     has_pil = False
     try:
-        import PIL
+        import PIL  # noqa: F401
         has_pil = True
     except ImportError:
         pass
@@ -76,7 +81,15 @@ def get_system_capabilities() -> dict[str, Any]:
         p = shutil.which(rt)
         runtimes[rt] = {"available": bool(p), "path": p}
 
+    from app.core.config import settings
+    from pathlib import Path
+    import importlib.util
+    import sys
+    data = Path(settings.tessdata_dir or Path(sys.prefix) / "tessdata")
+    ocr = settings.ocr_backend != "off" and bool(shutil.which(settings.tesseract_cmd) or (
+        importlib.util.find_spec("tesserocr") and all((data / f"{lang}.traineddata").exists() for lang in settings.ocr_languages.split("+"))))
     return {
+        "ocr": {"available": ocr, "languages": settings.ocr_languages},
         "ffmpeg": {"available": bool(ffmpeg_path), "path": ffmpeg_path},
         "ffprobe": {"available": bool(ffprobe_path), "path": ffprobe_path},
         "opencv": {"available": has_cv2, "version": cv2_version},

@@ -46,3 +46,20 @@ class BaseVideoProvider(ABC):
     def check_prerequisites(self) -> dict[str, Any]:
         """Check runtime dependencies for this provider."""
         return {"ready": True, "details": "No special prerequisites"}
+
+
+def transfer_guard(limit, callback=None):
+    """Limit aggregate media bytes even across separate audio/video streams."""
+    seen = {}
+
+    def guard(event):
+        size = event.get("downloaded_bytes") or 0
+        key = event.get("filename") or "media"
+        seen[key] = max(size, seen.get(key, 0))
+        if sum(seen.values()) > limit:
+            raise ValueError("Provider media exceeds configured download limit.")
+        if callback and event.get("status") == "downloading":
+            total = event.get("total_bytes") or event.get("total_bytes_estimate") or 0
+            callback(min(100, 100 * size / total) if total else 0, "Downloading provider media")
+
+    return guard

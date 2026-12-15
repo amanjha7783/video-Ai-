@@ -1,0 +1,2 @@
+# Optional in-process Tesseract adapter. Put traineddata in the environment's tessdata directory.
+tesserocr>=2.8,<3

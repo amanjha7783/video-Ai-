@@ -1,14 +1,35 @@
 import os
+from app.core.config import settings
 import subprocess
 from pathlib import Path
-from fastapi import HTTPException
 
 
 def extract_audio(video_path: str, audio_path: str) -> None:
     Path(audio_path).parent.mkdir(parents=True, exist_ok=True)
     command = [
-        "ffmpeg", "-y", "-i", video_path, "-vn", "-ac", "1", "-ar", "16000",
-        "-c:a", "mp3", "-b:a", "64k", audio_path,
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-y",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-format_whitelist",
+        "mov,matroska,webm,avi,mpeg,mpegts,asf,flv",
+        "-i",
+        video_path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-af",
+        "highpass=f=65",
+        "-t",
+        str(settings.slide_max_duration_minutes * 60),
+        "-c:a",
+        "pcm_s16le",
+        audio_path,
     ]
     try:
         completed = subprocess.run(command, capture_output=True, text=True, timeout=60 * 60)
@@ -17,4 +38,4 @@ def extract_audio(video_path: str, audio_path: str) -> None:
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("Audio extraction timed out. Try a shorter video.") from exc
     if completed.returncode != 0 or not os.path.exists(audio_path):
-        raise RuntimeError(f"FFmpeg could not extract audio: {completed.stderr[-1200:]}")
+        raise RuntimeError("No decodable audio stream was found.")

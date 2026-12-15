@@ -17,11 +17,18 @@ services:
     build: ./backend
     environment:
       DATABASE_URL: postgresql+psycopg://videomind:videomind_local_password@db:5432/videomind
-      SECRET_KEY: change-this-before-deployment
+      SECRET_KEY: ${SECRET_KEY:-change-this-before-deployment}
       UPLOADS_DIR: /app/storage/uploads
       SLIDES_DIR: /app/storage/slides
       TEMP_DIR: /app/storage/temp
-      SLIDES_ENABLED: "true"
+      SLIDES_ENABLED: ${SLIDES_ENABLED:-true}
+      OCR_BACKEND: ${OCR_BACKEND:-tesseract}
+      OCR_LANGUAGES: ${OCR_LANGUAGES:-eng}
+      SLIDE_SAMPLE_FPS: ${SLIDE_SAMPLE_FPS:-1.0}
+      SLIDE_OUTPUT_WIDTH: ${SLIDE_OUTPUT_WIDTH:-1280}
+      SLIDE_MIN_INTERVAL_SECONDS: ${SLIDE_MIN_INTERVAL_SECONDS:-1.5}
+      SLIDE_MAX_VIDEO_SIZE_MB: ${SLIDE_MAX_VIDEO_SIZE_MB:-500}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}

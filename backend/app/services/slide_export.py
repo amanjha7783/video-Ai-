@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import os
 import zipfile
 from pathlib import Path
 from typing import Sequence
 
 from PIL import Image
+from app.services.documents import draw, lines
+from app.services.slide_dedup import unique_pdf_slides
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import landscape, A4
 from reportlab.pdfgen import canvas
@@ -17,14 +18,16 @@ def generate_slide_pdf(
     output_pdf_path: str,
     video_title: str = "Presentation Slides",
 ) -> str:
-    """Generate a presentation PDF containing one slide per page with timestamp and title footer."""
+    """Write one page per distinct slide with the original timestamp and image."""
+    base_dir = Path(slides_base_dir)
+    slides_info = unique_pdf_slides(slides_info, base_dir)
     if not slides_info:
         raise ValueError("Cannot generate PDF: No slides provided.")
 
-    pdf_path = Path(output_pdf_path)
-    pdf_path.parent.mkdir(parents=True, exist_ok=True)
-
-    base_dir = Path(slides_base_dir)
+    pdf_path = output_pdf_path
+    if isinstance(pdf_path, (str, Path)):
+        Path(pdf_path).parent.mkdir(parents=True, exist_ok=True)
+        pdf_path = str(pdf_path)
 
     # Use landscape A4 (841.89 x 595.27 points)
     page_width, page_height = landscape(A4)
@@ -35,7 +38,7 @@ def generate_slide_pdf(
     usable_width = page_width - (2 * margin_x)
     usable_height = page_height - margin_top - footer_height
 
-    c = canvas.Canvas(str(pdf_path), pagesize=landscape(A4))
+    c = canvas.Canvas(pdf_path, pagesize=landscape(A4))
 
     total_slides = len(slides_info)
     clean_title = (video_title or "Presentation Slides").strip()
@@ -44,12 +47,7 @@ def generate_slide_pdf(
 
     for index, slide in enumerate(slides_info, start=1):
         image_rel_path = slide.get("image_filename") or slide.get("image_path")
-        if not image_rel_path:
-            continue
-
         full_img_path = base_dir / image_rel_path
-        if not full_img_path.is_file():
-            continue
 
         # Get image dimensions using PIL
         try:
@@ -85,7 +83,7 @@ def generate_slide_pdf(
 
         c.setFont("Helvetica-Bold", 8.5)
         c.setFillColor(colors.HexColor("#333f56"))
-        c.drawString(margin_x, footer_height - 18, clean_title)
+        draw(c, margin_x, footer_height - 18, next(lines(clean_title, 8.5, 300), ""), 8.5)
 
         c.setFont("Helvetica", 8)
         c.setFillColor(colors.HexColor("#6b7a99"))

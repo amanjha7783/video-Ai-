@@ -4,7 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
+    ffmpeg tesseract-ocr tesseract-ocr-hin tesseract-ocr-ben fonts-dejavu-core fonts-noto-core fonts-ipafont-gothic \
     libgl1 \
     libglib2.0-0 \
     nodejs \

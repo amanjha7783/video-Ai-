@@ -1,0 +1,5 @@
+# Optional CPU runtime. The base API still works with a hosted endpoint or source excerpts.
+--extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+--only-binary=llama-cpp-python
+llama-cpp-python==0.3.36
+huggingface-hub>=0.27,<3

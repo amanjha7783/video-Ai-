@@ -6,7 +6,7 @@ ALLOWED_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", 
 def extract_youtube_id(url: str) -> str:
     parsed = urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or (parsed.hostname or "").lower() not in ALLOWED_HOSTS:
-        raise ValueError("For URL processing, this MVP currently accepts YouTube URLs only.")
+        raise ValueError("Expected a supported YouTube link.")
     host = (parsed.hostname or "").lower()
     if host == "youtu.be":
         video_id = parsed.path.strip("/").split("/")[0]
@@ -25,7 +25,12 @@ def fetch_youtube_transcript(video_id: str) -> tuple[list[dict], str | None]:
         from youtube_transcript_api import YouTubeTranscriptApi
     except ImportError as exc:
         raise RuntimeError("youtube-transcript-api is not installed.") from exc
-    transcript = YouTubeTranscriptApi().fetch(video_id, languages=["en", "hi", "mr", "bn", "gu", "ta", "te", "kn", "ml", "pa", "ur"])
+    tracks = list(YouTubeTranscriptApi().list(video_id))
+    if not tracks:
+        return [], None
+    # Auto-caption language is a useful signal for the original audio track.
+    native = next((t for t in tracks if t.is_generated), tracks[0])
+    transcript = next((t for t in tracks if t.language_code == native.language_code), native).fetch()
     segments = []
     for index, snippet in enumerate(transcript.snippets):
         segments.append({

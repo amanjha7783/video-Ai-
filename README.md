@@ -1,304 +1,202 @@
 # VideoMind AI
 
-**VideoMind AI** is a multilingual video understanding workspace. It turns uploaded videos and supported public YouTube caption URLs into timestamped transcripts, translated transcript segments, summaries, subtitles, chapter outlines, study material, semantic search results, and RAG-grounded chat answers.
+VideoMind turns a lecture into a searchable transcript, a gallery of original board captures and a study guide. A student can check a formula against the frame it came from, jump back to the explanation and export only the boards they want.
 
-This repository is a runnable MVP with an extensible architecture. It uses real speech recognition, sentence-transformer embeddings, a vector-backed retrieval pipeline, and an OpenAI-compatible LLM endpoint. It does not use prefilled or simulated AI responses.
+![The VideoMind player and synchronized transcript](docs/workspace.png)
 
-## Features in this build
+These screenshots are from the running application processing a synthetic algebra lecture with synthesized speech. No external language model was configured for the screenshots.
 
-| Feature | Current implementation |
-|---|---|
-| User registration and login | JWT bearer authentication |
-| Upload video | MP4, MOV, AVI, MKV, WebM, MPEG; configurable size limit |
-| Speech transcription | faster-whisper + FFmpeg; background task |
-| Public video URL | YouTube caption retrieval through `youtube-transcript-api`; caption availability required |
-| Transcript | Timestamped segments, edit and re-index |
-| Multilingual translation | LLM-based segment translation with original timestamps |
-| RAG | Segment-aware chunking, multilingual embeddings, per-video retrieval, timestamped source chunks |
-| Vector persistence | pgvector column on PostgreSQL; JSON vector storage for local SQLite mode |
-| Video Q&A | RAG retrieval + LLM answer + source time ranges |
-| Summaries | Short, detailed, bullet, key-takeaway, technical, revision, etc. |
-| Study assistant | Notes, MCQs, flashcards, viva prompts |
-| Chapters | LLM-generated topic chapters with time ranges |
-| AI Slide Extractor | Computer-vision slide extraction (FFmpeg + OpenCV dHash + structural correlation + sharpness); timestamped slide gallery |
-| Slide Export | Presentation-ready PDF generation (one slide per landscape page + footer metadata) and ZIP download |
-| Public Video Ingestion | Extensible provider-adapter architecture (yt-dlp for YouTube, SSRF-protected streaming for direct MP4/WebM URLs) |
-| Semantic search | Multilingual query embeddings and transcript chunk retrieval |
-| Subtitles | SRT and WebVTT downloads, original or translated |
-| Export | TXT, Markdown, PDF, DOCX |
-| Video workspace | React UI with video player, transcript editor, chat, translation, study tools, chapters, and export |
-| Docker | Compose setup with PostgreSQL + pgvector |
+## What works
+
+| Workflow | Implementation |
+| --- | --- |
+| Import | MP4, MOV, AVI, MKV, WebM and MPEG uploads. Public YouTube captions, supported public media files and provider adapters where access is permitted |
+| Listen | FFmpeg PCM audio, pretrained faster-whisper with VAD, original script, timestamped corrections, re-indexing and optional pyannote speaker labels |
+| Review | Logical board sections, thumbnails, full captures, keyboard navigation, timestamps, OCR preview, inclusion controls and a ZIP of all images |
+| AI Lecture Notes | Timestamped sections, images, OCR, source excerpts or model explanations, formulas, examples, revision guide and optional practice questions. Update individual sections without decoding the video again |
+| Ask video | Per-video keyword and vector retrieval, conversational follow-ups, numbered evidence, time queries and associated board previews |
+| Study | Summaries, chapter outlines, topic explanations, revision, definitions, formula sheets, flashcards, short answers, viva and MCQs with hidden answers and explanations |
+| Export | Original or translated transcript PDF, selected board PDF, complete notes PDF, DOCX, Markdown, TXT, SRT and WebVTT. Summary, study and chat exports remain available |
+
+Without an LLM, **Source excerpts** displays actual speech, available board text and extractive notes. Chat returns matching excerpts. Configuring a compatible model enables generated explanations, translation, summaries, quizzes and model-written answers. The selected endpoint receives the applicable text, including OCR and chat context. The optional CPU model runs locally and requires no API key.
+
+![A lecture notes section with its source board](docs/notes.png)
 
 ## Architecture
 
-```text
-Video upload / YouTube captions / Public video link
-            |
-            +-------------------------------------------+
-            |                                           |
-            v                                           v
-[Speech Transcription Pipeline]             [AI Slide Extraction Pipeline]
-      FFmpeg audio extraction               FFprobe metadata & resolution
-            |                                           |
-            v                                           v
-   faster-whisper transcription             FFmpeg frame extraction (configurable FPS)
-            |                                           |
-            v                                           v
-  Timestamped transcript segments           OpenCV perceptual hashing & sharpness
-            |                                           |
-            v                                           v
-  Chunking + multilingual embeddings        Deduplication & transition stabilization
-            |                                           |
-            v                                           v
-       pgvector / SQLite                    Timestamped unique slide gallery
-            |                                           |
-            v                                           v
-    RAG-grounded chat & study tools         ReportLab Landscape PDF & ZIP export
+```mermaid
+flowchart TD
+    UI[React + TypeScript + Vite] --> API[FastAPI / JWT]
+    API --> DB[(SQLAlchemy / SQLite or PostgreSQL + pgvector)]
+    API --> Jobs[Persisted video and extraction job state]
+    Jobs --> Input[Local upload or permitted provider]
+    Input --> Audio[FFmpeg mono PCM / Whisper + VAD]
+    Input --> Frames[FFmpeg JPEG stream / OpenCV]
+    Input --> Captions[Public YouTube captions]
+    Audio --> Speech[Timestamped speech]
+    Captions --> Speech
+    Frames --> Gallery[Selected JPEGs / optional Tesseract OCR]
+    Gallery --> Notes[Time-aligned lecture notes]
+    Speech --> Notes
+    Speech --> Search[BM25 + multilingual cosine / rank fusion]
+    Gallery --> Search
+    Notes -->|topic hints| Search
+    Search --> Answer[Evidence excerpts or grounded LLM]
+    Notes --> Export[ReportLab / python-docx / Markdown]
 ```
 
+### How a board becomes a page
 
-### Main technology choices
+1. FFprobe checks video metadata. FFmpeg streams sampled JPEGs at the chosen resolution. A sample budget reduces the rate on long recordings. The extractor keeps small comparison images and the current candidates in memory.
+2. OpenCV looks for a large quadrilateral, rectifies it for comparison when found and falls back to the full frame. Morphology isolates dark marker or light chalk. Phase correlation compensates for small camera shifts. Laplacian sharpness and large foreground or glare regions influence selection.
+3. The tracker compares added and lost strokes. Progressive additions replace the previous partial state. Erasure, a persistent edit or a stable scene change opens a new section. The section start and the chosen frame time are stored separately.
+4. SHA-256, DCT perceptual hashes, local SSIM, stroke differences and optional OCR comparisons help remove returns and preserve changes to formulas. OCR uses confidence filtering. The exported evidence is the full sampled JPEG. No generative model redraws it.
+5. Review **Boards & slides** before exporting. Re-extraction publishes a new gallery on success. The selection controls notes, board retrieval and the board-only PDF. ZIP contains every detected image. Previously extracted galleries need re-extraction to gain OCR and section metadata.
 
-- **Frontend:** React, TypeScript, Vite, Lucide icons, custom responsive CSS.
-- **Backend:** FastAPI, SQLAlchemy, Pydantic, JWT, BackgroundTasks.
-- **Speech:** FFmpeg and faster-whisper.
-- **Embeddings:** `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384-dimensional multilingual vectors; selected as a comparatively compact default).
-- **Vector store:** PostgreSQL + pgvector in Docker; SQLite + JSON vectors for simple local development.
-- **LLM:** Any configured OpenAI-compatible API. A local Ollama OpenAI-compatible endpoint can also be used.
-- **Video captions:** `youtube-transcript-api` for available YouTube captions. The app does not bypass restrictions or download arbitrary videos.
+### Speech, retrieval and generation
 
-## Requirements
+- Whisper performs pretrained inference with automatic language detection and silence filtering. It can switch language by segment. YouTube captions depend on the published tracks. Timing is kept on translation and corrections.
+- Speech chunks overlap at segment boundaries with duration and silence-gap checks. The default Sentence Transformer produces 384-dimensional multilingual embeddings. SQLAlchemy stores them as pgvector on PostgreSQL or JSON on SQLite. Cosine scoring currently runs in Python over one video's chunks. OCR is embedded during extraction when the speech index is available. Missing board vectors are computed at query time when possible.
+- BM25 and semantic rankings are combined by reciprocal rank fusion. Optional cross-encoder reranking considers up to 30 matches. Explicit timestamps resolve to real speech intervals or nearby board text. Broad requests sample chronological ranges. Generated topic labels are search hints. Numbered sources contain the underlying transcript or OCR, surrounding speech, seek time and available board reference.
+- The model sees at most eight recent messages for the same video and user. The UI loads the latest 100. Unsupported or invalid numbered citations are rejected. Correct numbering alone cannot establish that a claim is true.
+- Notes align sections with board starts, available chapters and time windows. The PDF includes a cover, page-numbered contents and revision pages. Markdown embeds images as data URLs. When sources change, regenerate notes and affected translations.
+- This repository uses pretrained models, traditional computer vision, retrieval and optional LLM generation. It contains no model training or fine-tuning.
 
-- Python 3.11 or newer.
-- Node.js 20 or newer and npm.
-- FFmpeg installed and available on `PATH` for uploaded video processing.
-- Internet access on first model use so faster-whisper and SentenceTransformer model weights can be downloaded, unless you have already cached them.
-- An LLM API key, or an OpenAI-compatible local model server such as Ollama, for chat, translation, summaries, study material, and chapter generation.
+## Windows setup
 
-A computer with 16 GB RAM can run the default CPU configuration, but first model downloads and long videos will take time. For a lower-memory laptop, use `WHISPER_MODEL=tiny` or `small` only after testing quality, and process shorter videos first.
+The verified development path uses Python 3.13, npm and FFmpeg with FFprobe on PATH. The older Python 3.11 beta on the original machine could not load PyTorch. Use a separate environment to preserve existing installations. First use downloads Whisper and multilingual MiniLM weights unless already cached.
 
-## Option 1: Run locally on Windows
-
-### 1. Install FFmpeg
-
-Install FFmpeg and make sure this command works in a new terminal:
+**Terminal 1** in PowerShell
 
 ```powershell
+Set-Location E:\videomind-ai\backend
 ffmpeg -version
+ffprobe -version
+if (!(Test-Path .\.venv313\Scripts\python.exe)) { py -3.13 -m venv .venv313 }
+.\.venv313\Scripts\python.exe -m pip install -r requirements.txt
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-### 2. Configure the backend
+Set a private random `SECRET_KEY` in `backend/.env`. If you already have a configured database, keep its connection and back it up before upgrading. Startup creates missing tables, including `generation_drafts` for resumable work, and runs the additive migration in `app/migrations.py` for legacy slides, videos and translations.
 
-Open a terminal in the project folder:
+**Local AI for Windows**. From the same `backend` directory, install the optional CPU runtime and download the pretrained quantized Qwen3.5 2B model once (about 1.3 GB). Skip this step if using a separate model endpoint or source excerpts.
 
 ```powershell
-cd backend
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-Copy-Item .env.example .env
+.\.venv313\Scripts\python.exe -m pip install -r requirements-local.txt
+.\.venv313\Scripts\python.exe setup_local_model.py
 ```
 
-Edit `backend/.env`:
+The installer checks the SHA-256 digest and loads the weights from `storage/models`. Leave `LLM_BASE_URL` and `LLM_API_KEY` empty for in-process generation. Restart the API, check that `/api/health` reports `"llm_provider": "local"`, then look for **Local AI · Qwen** in the workspace. The default Docker image skips this optional runtime.
 
-```env
-SECRET_KEY=replace-with-a-long-random-secret
-DATABASE_URL=sqlite:///./videomind.db
-UPLOADS_DIR=../storage/uploads
-WHISPER_MODEL=base
-WHISPER_DEVICE=cpu
-WHISPER_COMPUTE_TYPE=int8
-EMBEDDING_MODEL=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
-EMBEDDING_DIMENSIONS=384
-LLM_API_KEY=your-api-key
-LLM_BASE_URL=
-LLM_MODEL=gpt-4o-mini
-CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
-```
+Choose **Hinglish** for Hindi written in Roman letters with familiar English terms in Translate, AI Lecture Notes, Summary, Ask video, Study assistant or Chapters. Exports retain source timestamps, board images and original OCR. CPU inference can take a long time for a full lecture. The web app saves completed translation batches and AI note sections. Pause and generate again with the same settings to resume. Editing the source invalidates those checkpoints. Check technical terms and calculations against the recording.
 
-If you use Ollama instead of a hosted API, configure its OpenAI-compatible endpoint. For example:
-
-```env
-LLM_API_KEY=ollama
-LLM_BASE_URL=http://localhost:11434/v1
-LLM_MODEL=llama3.1:8b
-```
-
-Make sure the selected model is actually available in Ollama. Do not commit `.env` or API keys to GitHub.
-
-### 3. Start the backend
-
-From the `backend` directory, with the virtual environment active:
+**Optional Windows OCR** in the same terminal
 
 ```powershell
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+.\.venv313\Scripts\python.exe -m pip install -r requirements-ocr-windows.txt
+New-Item -ItemType Directory -Force .\.venv313\tessdata | Out-Null
+foreach ($lang in 'eng','hin','ben') {
+  Invoke-WebRequest "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/$lang.traineddata" -OutFile ".\.venv313\tessdata\$lang.traineddata"
+}
 ```
 
-Check the API at:
+Use `OCR_BACKEND=tesserocr` and `OCR_LANGUAGES=eng+hin` in `backend/.env` for mixed English and Hindi boards. Use just `eng` for English. The default searches for the Tesseract executable, then tries tesserocr with local traineddata. Missing OCR still allows visual selection. Check `/api/system/capabilities` and inspect actual OCR in the gallery.
 
-- Health: <http://localhost:8000/api/health>
-- API documentation: <http://localhost:8000/docs>
-
-### 4. Start the frontend
-
-Open a second terminal:
+**Start the API** from the backend folder
 
 ```powershell
-cd frontend
-npm install
-Copy-Item .env.example .env
-npm run dev
+.\.venv313\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-Open <http://localhost:5173>.
+**Terminal 2**
 
-Create an account, upload a short video, and wait for processing. The first transcription and embedding runs download model weights and can take longer than subsequent runs.
-
-## Option 2: Run with Docker Compose
-
-1. Install Docker Desktop and start it.
-2. In the project root, create a `.env` file if you want to configure an LLM key:
-
-```env
-LLM_API_KEY=your-api-key
-LLM_BASE_URL=
-LLM_MODEL=gpt-4o-mini
+```powershell
+Set-Location E:\videomind-ai\frontend
+npm ci
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
 ```
 
-3. Start the services:
+Open [VideoMind](http://127.0.0.1:5173), [health](http://127.0.0.1:8000/api/health) and [API documentation](http://127.0.0.1:8000/docs). Keep `VITE_API_URL` pointed at the running API.
 
-```bash
-docker compose up --build
+### Docker Compose
+
+From the repository root, copy `.env.example` to `.env` only if absent, replace development secrets and run `docker compose up --build` with Docker Desktop running. Compose uses PostgreSQL 16 with pgvector, a model cache volume and local storage. The backend image includes FFmpeg, Tesseract with English, Hindi and Bengali data, and Unicode fonts. The Compose credentials and Vite server are for development. Configuration validation alone does not test the containers.
+
+### Settings
+
+See [backend/.env.example](backend/.env.example) for local settings and [.env.example](.env.example) for Compose overrides.
+
+| Setting | Use |
+| --- | --- |
+| `DATABASE_URL`, `UPLOADS_DIR`, `SLIDES_DIR`, `TEMP_DIR` | SQLite by default. Local paths resolve from the backend directory |
+| `MAX_UPLOAD_MB`, `SLIDE_MAX_VIDEO_SIZE_MB`, `SLIDE_MAX_DURATION_MINUTES` | 500 MB upload and remote limits, 240-minute duration cap |
+| `WHISPER_MODEL`, `WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE`, `WHISPER_THREADS` | Defaults are base, cpu, int8 and 4. Avoid English-only models for multilingual speech |
+| `DIARIZATION_MODEL`, `HF_TOKEN` | Optional pyannote.audio 4 compatible pipeline. Install separately and obtain any required model access. Speaker labels use maximum overlap. An unavailable pipeline leaves labels empty |
+| `SLIDE_SAMPLE_FPS`, `MAX_SAMPLED_FRAMES`, `SLIDE_OUTPUT_WIDTH`, `SLIDE_MAX_EXTRACTED` | Defaults are 1 fps, 18000 samples, 1280 pixels and 200 captures |
+| `SLIDE_MIN_INTERVAL_SECONDS`, `SLIDE_DETECTION_THRESHOLD`, `SLIDE_SIMILARITY_THRESHOLD`, `BOARD_ERASE_FRACTION` | Default interval 1.5 seconds, stroke sensitivity 0.02, similarity 0.88 and erase fraction 0.28 |
+| `OCR_BACKEND`, `TESSERACT_CMD`, `TESSDATA_DIR`, `OCR_LANGUAGES`, `OCR_MIN_CONFIDENCE` | Select off, tesseract or tesserocr. Default confidence floor 55 |
+| `PDF_FONT_PATHS` | Extra TrueType font paths separated by semicolons on Windows or colons on Linux. ReportLab uses HarfBuzz and available system fonts including Nirmala and Noto. Verify script coverage on the target host |
+| `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`, `MIN_SEMANTIC_SCORE`, `RERANKER_MODEL` | Match dimensions to the database and re-index if the embedding model changes. Optional cross-encoder defaults off |
+| `LLM_LOCAL_MODEL`, `LLM_THREADS` | Path to the local Qwen GGUF relative to backend and CPU thread count (default 6). Set the path to an empty string to disable it |
+| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | A configured OpenAI-compatible endpoint takes precedence. For local inference set the base URL, e.g. `http://localhost:11434/v1`, and the name of an installed model |
+| `RATE_LIMIT_PER_MINUTE`, `SLIDE_MAX_CONCURRENT_JOBS` | Per-process write request limit per client IP and concurrent media job slots. Defaults are 90 and 2 |
+
+## API map
+
+Authenticate with `POST /api/auth/register` or `POST /api/auth/login`. Use a bearer token for private calls. Video-specific paths below begin with `/api/videos/{id}`.
+
+| Action | Routes |
+| --- | --- |
+| Library | `POST /api/videos/upload`, `POST /api/videos/process-url`, `GET /api/videos`, `GET /status`, `POST /retry`, `DELETE /api/videos/{id}` |
+| Playback | `POST /media-ticket`, `GET /media?token=…`. The browser uses an expiring ticket scoped to a video |
+| Speech | `GET/PUT /transcript`, `POST /translate`, `GET /translations`, `GET /translations/{language}`, `GET /subtitles/{language}?fmt=vtt` |
+| Boards | `POST /slides/extract`, `POST /api/videos/slides/extract-url`, `GET /slides/status`, `POST /slides/cancel`, `GET/DELETE /slides` |
+| Review | `PATCH /slides/{slide_id}` with `{"included":false}`, `GET /slides/{slide_id}/image` or `/thumbnail`, `GET /slides/export.pdf` or `/slides/export.zip` |
+| Notes | `POST /notes` with `{"language":"original","mode":"auto","quiz":false}`. Supply zero-based `section` to refresh one section. Preview via `GET /notes?language=original` |
+| Learning | `POST /search`, `POST /chat`, `GET /chat-history`, `POST /study`, `POST /summarize`, `GET/POST /chapters` |
+| Documents | `GET /export?kind=notes&fmt=pdf&language=original`. Also supports transcript, summary, study and chat |
+
+## Check a real classroom lecture
+
+1. Register and upload a recording you have permission to process. Choose a short clip containing progressive writing, a pause, a small equation correction and an erasure. Record their actual times first.
+2. Compare transcript language, original script and timing against the audio. Save a correction and verify search finds the new text. If configured, generate a translation and compare subtitle times.
+3. Review **Boards & slides** at full size. Check whether the completed board survived, the teacher obscures any writing and a changed equation has its own capture. Try 2 fps for brief states. Exclude unwanted frames.
+4. Generate **AI Lecture Notes**, compare each section with playback and check the OCR. Update a section, then open all three PDFs. Verify the contents page, image order, formulas and language glyphs.
+5. Ask about an actual timestamp, a board equation and a follow-up. Click the evidence and check the seek position. Ask an unrelated question to check abstention. With a model configured, try MCQs before revealing answers.
+
+## Tests and evaluation
+
+```powershell
+Set-Location E:\videomind-ai\backend
+.\.venv313\Scripts\python.exe -m pytest -q
+.\.venv313\Scripts\python.exe -m pip check
+Set-Location ..\frontend
+npm run build
+Set-Location ..
+docker compose config --quiet
 ```
 
-4. Open:
+Tests isolate uploads, slides and SQLite in a temporary directory. Synthetic frames cover accumulation, erasure, equation changes, glare/occlusion heuristics, repeats, jitter and blur. API tests cover exports, permissions, limits, job recovery, timestamps, translations and citation validation. Model-dependent unit tests use controlled responses. They do not benchmark pretrained model quality.
 
-- Frontend: <http://localhost:5173>
-- Backend docs: <http://localhost:8000/docs>
+For independent evaluation, run `python evaluate.py labels.json --k 5 --tolerance 2` from the backend environment. Supply your own JSON arrays using the schema below. The sample illustrates field types only. Omit unavailable categories.
 
-Docker Compose uses PostgreSQL with pgvector. Persistent database, uploaded media, and model caches are stored in Docker volumes or the project `storage` directory.
-
-**Before any public deployment:** change the database password and `SECRET_KEY`, configure HTTPS and private object storage, set strict CORS origins, add rate limiting and quotas, and review the media access-token approach. The Compose credentials are for local development only.
-
-## Using the application
-
-1. Register or sign in.
-2. Upload a supported video, or paste a YouTube URL with accessible captions.
-3. Wait until video status becomes `ready`.
-4. Confirm that `RAG indexed` appears before using semantic search or video chat.
-5. Open **Transcript** to search, edit, and save the transcript. Saving rebuilds the chunk index.
-6. Open **Translate** to choose a target language.
-7. Open **Summary** to generate an AI summary.
-8. Open **Ask video** to ask a question. The response includes retrieved transcript source ranges; select a source to seek to that time in an uploaded video.
-9. Open **Slides** to extract presentation slides, browse the timestamped gallery, preview full slides, jump to slide timestamps in the video player, and download the complete PDF or ZIP image bundle.
-10. Use **Study tools**, **Chapters**, **Subtitles**, and **Export** for the remaining workflows.
-
-## Environment variables
-
-| Variable | Purpose | Default |
-|---|---|---|
-| `DATABASE_URL` | SQL database connection | `sqlite:///./videomind.db` |
-| `SECRET_KEY` | JWT signing secret | development placeholder (replace it) |
-| `UPLOADS_DIR` | Upload storage path | `../storage/uploads` |
-| `SLIDES_DIR` | Extracted slides directory | `../storage/slides` |
-| `TEMP_DIR` | Temporary download & frame working dir | `../storage/temp` |
-| `MAX_UPLOAD_MB` | Maximum upload size | `500` |
-| `SLIDES_ENABLED` | Toggle slide extraction feature | `true` |
-| `SLIDE_SAMPLE_FPS` | Candidate frame extraction FPS | `1.0` |
-| `SLIDE_OUTPUT_WIDTH` | Extracted slide resolution width | `1280` |
-| `SLIDE_MIN_INTERVAL_SECONDS` | Minimum interval between detected slides | `1.5` |
-| `SLIDE_DETECTION_THRESHOLD` | Scene-change detection sensitivity | `0.02` |
-| `SLIDE_SIMILARITY_THRESHOLD` | Perceptual correlation dedupe threshold | `0.88` |
-| `SLIDE_MAX_VIDEO_SIZE_MB` | Max download size for public URL ingest | `500` |
-| `WHISPER_MODEL` | faster-whisper model size/name | `base` |
-| `WHISPER_DEVICE` | `cpu` or `cuda` | `cpu` |
-| `WHISPER_COMPUTE_TYPE` | CTranslate2 compute type | `int8` |
-| `EMBEDDING_MODEL` | SentenceTransformer model | multilingual MiniLM L12 v2 |
-| `EMBEDDING_DIMENSIONS` | Vector width; must match selected model | `384` |
-| `LLM_API_KEY` | Hosted LLM API key | empty |
-| `LLM_BASE_URL` | Optional OpenAI-compatible endpoint | empty |
-| `LLM_MODEL` | Chat model name | `gpt-4o-mini` |
-| `CORS_ORIGINS` | Allowed frontend origins | local Vite origins |
-
-## API overview
-
-FastAPI interactive docs at `/docs` list all endpoints. Main routes include:
-
-- `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`
-- `POST /api/videos/upload`, `POST /api/videos/process-url`, `GET /api/videos`
-- `GET /api/videos/{id}/status`, `GET /api/videos/{id}/transcript`, `PUT /api/videos/{id}/transcript`
-- `POST /api/videos/{id}/translate`, `GET /api/videos/{id}/translations`
-- `POST /api/videos/{id}/summarize`, `POST /api/videos/{id}/chat`
-- `POST /api/videos/{id}/study`, `POST /api/videos/{id}/chapters`
-- `POST /api/videos/{id}/search`, `GET /api/videos/{id}/subtitles/{language}`
-- `GET /api/videos/{id}/export`, `DELETE /api/videos/{id}`
-
-### AI Slide Extractor endpoints:
-
-- `POST /api/videos/{id}/slides/extract` — Start slide extraction for an existing video (with optional settings: `sample_fps`, `output_width`, `min_interval_seconds`, `detection_threshold`, `duplicate_removal`).
-- `POST /api/videos/slides/extract-url` — Validate public video URL (YouTube or direct HTTP/HTTPS), ingest metadata, and start slide extraction.
-- `GET /api/videos/{id}/slides/status` — Get extraction job progress, current stage, frames analyzed, and slides detected.
-- `GET /api/videos/{id}/slides` — Return list of extracted slides with indices, timestamps, and dimensions.
-- `GET /api/videos/{id}/slides/{slide_id}/image` — Securely stream or serve the full-resolution slide image.
-- `GET /api/videos/{id}/slides/{slide_id}/thumbnail` — Securely serve slide thumbnail for fast gallery rendering.
-- `GET /api/videos/{id}/slides/export.pdf` — Download presentation-ready PDF with one slide per page and timestamp footer.
-- `GET /api/videos/{id}/slides/export.zip` — Download complete ZIP archive of all slide images.
-- `DELETE /api/videos/{id}/slides` — Delete extracted slides, job record, and export files.
-- `GET /api/system/capabilities` — Return status of FFmpeg, FFprobe, OpenCV, Pillow, yt-dlp, and JavaScript runtimes.
-
-All video routes require a Bearer token except health and media elements (which support query tokens).
-
-## Tests
-
-From `backend`:
-
-```bash
-python -m pytest -v
+```json
+{
+  "speech": [{"reference":"human transcript", "prediction":"recognized text"}],
+  "queries": [{"relevant":["source-A"], "ranked":["source-B","source-A"], "citation_supported":[true,false]}],
+  "boards": [{"reference":[12.0,48.0], "prediction":[11.5,48.5]}],
+  "duplicates": [{"reference":true, "prediction":false}]
+}
 ```
 
-The test suite covers:
-- Chunking and timestamp preservation.
-- SRT/VTT subtitle generation.
-- YouTube ID parsing and provider allow-lists.
-- SSRF protection against private IPs, loopback, and cloud metadata.
-- Perceptual difference hashing (dHash) and Hamming distance.
-- Image sharpness estimation and downsampled structural similarity.
-- Slide extraction on a synthetic 3-slide video with known timestamps.
-- ReportLab landscape PDF generation with footer metadata.
-- ZIP export archive generation.
-- Authenticated slide API endpoints and cascading file cleanup.
+WER and CER use Unicode NFC, case folding and normalized whitespace. Punctuation and number spelling matter. Recall@K and MRR use labeled source IDs. Citation accuracy requires manual support judgments. Board precision and recall use one-to-one timestamp matching within the specified tolerance. Duplicate accuracy compares labeled pairs. Undefined ratios are null.
 
-## JavaScript runtime for YouTube (EJS Challenge Solver)
+## Operational limits and next work
 
-When extracting media from YouTube with `yt-dlp`, a JavaScript runtime can be used for YouTube EJS challenge solving.
-`yt-dlp` automatically detects `node`, `deno`, `bun`, or `qjs` on your `PATH`.
-
-Recommended setup:
-- **Node.js**: If you already have Node installed (used for the frontend), `yt-dlp` will detect it automatically.
-- **Deno** (optional recommendation):
-  - Windows: `irm https://deno.land/install.ps1 | iex`
-  - Linux: `curl -fsSL https://deno.land/install.sh | sh`
-
-
-## Known limitations and next engineering steps
-
-This is an integrated starter/MVP, not a claim of production readiness. The following items need further work for a full production release:
-
-- **Speaker diarization:** transcript schema supports speaker metadata, but a diarization model (for example, a compatible pyannote pipeline with its access requirements) is not wired in yet.
-- **Public URLs:** this build supports YouTube caption retrieval. It does not download media from arbitrary public URLs or bypass unavailable/private captions. A compliant provider adapter can be added per platform.
-- **Translation and generative features:** require a configured LLM endpoint. Translation is processed in batches and keeps segment time ranges, but human review is advised for technical and subtitle use.
-- **RAG quality:** the MVP uses semantic embeddings and cosine retrieval. Hybrid BM25/vector retrieval, a cross-encoder reranker, ANN tuning, multilingual benchmark evaluation, and query rewriting are natural upgrades.
-- **Long-video jobs:** FastAPI BackgroundTasks are used for the starter. For concurrent production workloads, move processing to Celery/RQ with Redis, job leases, retries, and worker isolation.
-- **Video playback:** uploaded videos have a protected development stream route; YouTube player embedding is provided. Timestamp seeking through the embedded YouTube player can be upgraded to the YouTube IFrame Player API.
-- **Storage and operations:** use private object storage, retention policies, virus scanning, content quotas, observability, and automated database migrations for deployment.
-- **PDF/DOCX:** implemented through ReportLab and python-docx; formatting can be improved for complex Markdown and multilingual fonts.
-
-## Suggested next enhancements
-
-1. Add speaker diarization and speaker-aware retrieval.
-2. Add hybrid retrieval (BM25 + multilingual vector search) and a cross-encoder reranker.
-3. Move background jobs to Celery + Redis.
-4. Add live progress updates using WebSockets or Server-Sent Events.
-5. Add a model evaluation dashboard for WER, Recall@K, MRR, NDCG, faithfulness, and citation accuracy.
-6. Add a production object-storage adapter and signed media URLs.
+- Use one API process. Video and board job records resume on startup and active work is bounded. Retry failed speech or rerun extraction. Board cancellation is cooperative. There are no distributed job leases. Generation calls are synchronous. The web app sends `incremental: true` for translation and notes and repeats the request while `done` is false. Non-incremental API calls wait for the whole result. A separate persistent worker with leasing and quotas is the next step for multi-server deployments.
+- Frame sampling can miss brief edits. The foreground heuristic is not a trained person detector. Blur, camera motion, glare and handwriting can defeat OCR. Review original images. Evaluate handwriting-specific recognition against labeled classroom material before relying on it for math.
+- The chatbot reads speech and OCR. It cannot interpret an unlabeled diagram from pixels. Models can still produce errors. Long-video overview retrieval samples sections and may omit details. Verify citations. Speaker diarization, CJK and complex right-to-left typography depend on local models and fonts.
+- Public URLs are limited by provider support, permissions, captions, media format and platform restrictions. No credentials or DRM workarounds are provided. Direct URLs require a supported file extension. Each redirect is revalidated. Use network egress rules and sandbox external media tools before exposing them publicly. Some containers and codecs cannot play in every browser. YouTube uses embed start times, without continuous playback synchronization.
+- Before deployment, configure HTTPS, a private media volume, strong secrets, a reverse-proxy body limit, request quotas and redacted logs. Legacy query tokens remain accepted for compatibility. Avoid logging URLs with credentials or tickets. Add distributed rate limiting, retention and backup policies.
+- **Repository hygiene**. The original checkout already tracked 410 JPEGs, two PDFs and two ZIPs under `storage/slides`, plus `frontend/tsconfig.tsbuildinfo`. Review `git ls-files storage/slides`, back up any needed files, then use `git rm -r --cached -- storage/slides` and `git rm --cached -- frontend/tsconfig.tsbuildinfo` only when ready to stage untracking. These commands leave local files in place. Existing Git history still contains prior artifacts. Review privacy before publishing.

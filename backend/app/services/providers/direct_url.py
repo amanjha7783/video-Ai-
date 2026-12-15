@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import ipaddress
-import os
+from http.client import HTTPConnection, HTTPSConnection
+from urllib.parse import urljoin, urlsplit
+from contextlib import closing
+import time
 import socket
 from pathlib import Path
-from typing import Callable, Optional
 from urllib.parse import urlparse
 
-import httpx
 
 from app.core.config import settings
 from app.services.providers.base import BaseVideoProvider, VideoMetadata
@@ -33,6 +34,8 @@ class DirectUrlProvider(BaseVideoProvider):
             raise ValueError(f"Unsupported URL scheme: {parsed.scheme}. Only HTTP/HTTPS are allowed.")
 
         hostname = parsed.hostname
+        if parsed.username is not None or "\\" in url or any(ord(c) < 32 for c in url):
+            raise ValueError("Credentials and control characters are not allowed.")
         if not hostname:
             raise ValueError("URL has no hostname.")
 
@@ -59,7 +62,8 @@ class DirectUrlProvider(BaseVideoProvider):
 
             # Block private, loopback, link-local, multicast, reserved addresses
             if (
-                ip_obj.is_private
+                not ip_obj.is_global
+                or ip_obj.is_private
                 or ip_obj.is_loopback
                 or ip_obj.is_link_local
                 or ip_obj.is_multicast
@@ -70,129 +74,58 @@ class DirectUrlProvider(BaseVideoProvider):
                     f"Access to private/internal network addresses ({ip_str}) is blocked for security."
                 )
 
-        return hostname, port
+        return addr_info[0][4][0], port
 
     def get_metadata(self, url: str) -> VideoMetadata:
         self._validate_ssrf_safety(url)
-        parsed = urlparse(url)
-        filename = Path(parsed.path).name or "direct_video.mp4"
-        title = Path(filename).stem.replace("_", " ").replace("-", " ").capitalize()
+        filename = Path(urlparse(url).path).stem
+        return VideoMetadata(
+            title=filename.replace("_", " ")[:200] or "Public lecture",
+            source_type="direct",
+            source_url=url,
+            extractor="direct",
+        )
 
-        try:
-            with httpx.Client(timeout=10.0, follow_redirects=False) as client:
-                res = client.head(url)
-                filesize = None
-                if "content-length" in res.headers:
-                    try:
-                        filesize = int(res.headers["content-length"])
-                    except ValueError:
-                        pass
-                return VideoMetadata(
-                    title=title[:200],
-                    source_type="direct_url",
-                    source_url=url,
-                    extractor="direct",
-                    filesize=filesize,
-                )
-        except Exception:
-            return VideoMetadata(
-                title=title[:200],
-                source_type="direct_url",
-                source_url=url,
-                extractor="direct",
-            )
-
-    def download(
-        self,
-        url: str,
-        output_path: str,
-        progress_callback: Optional[Callable[[float, str], None]] = None,
-    ) -> VideoMetadata:
-        current_url = url
-        max_redirects = 5
-        max_bytes = settings.slide_max_video_size_mb * 1024 * 1024
-
-        client = httpx.Client(timeout=httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=60.0))
-        try:
-            # Handle redirects securely by checking SSRF on every hop
-            redirects = 0
-            while redirects <= max_redirects:
-                self._validate_ssrf_safety(current_url)
-                req = client.build_request("GET", current_url)
-                res = client.send(req, stream=True)
-
-                if res.status_code in {301, 302, 303, 307, 308}:
-                    location = res.headers.get("location")
-                    if not location:
-                        raise ValueError("Redirect response missing Location header.")
-                    res.close()
-                    # Resolve relative redirect if needed
-                    parsed_loc = urlparse(location)
-                    if not parsed_loc.netloc:
-                        base = urlparse(current_url)
-                        location = f"{base.scheme}://{base.netloc}{location}"
-                    current_url = location
-                    redirects += 1
-                    continue
-                break
-
-            if res.status_code >= 400:
-                res.close()
-                raise ValueError(f"HTTP error {res.status_code} downloading video from URL.")
-
-            content_type = res.headers.get("content-type", "").lower()
-            if content_type and not (
-                content_type.startswith("video/")
-                or content_type.startswith("application/octet-stream")
-                or content_type.startswith("binary/octet-stream")
-            ):
-                res.close()
-                raise ValueError(
-                    f"URL returned non-video content-type: '{content_type}'. Please verify direct video link."
-                )
-
-            content_length = res.headers.get("content-length")
-            total_size = int(content_length) if content_length and content_length.isdigit() else None
-            if total_size and total_size > max_bytes:
-                res.close()
-                raise ValueError(
-                    f"Video file size ({total_size / (1024*1024):.1f} MB) exceeds maximum allowed limit ({settings.slide_max_video_size_mb} MB)."
-                )
-
-            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-            downloaded = 0
-
-            with open(output_path, "wb") as out_file:
-                for chunk in res.iter_bytes(chunk_size=128 * 1024):
-                    if not chunk:
+    def download(self, url, output_path, progress_callback=None):
+        meta = self.get_metadata(url)
+        limit = settings.slide_max_video_size_mb * 1024 * 1024
+        deadline = time.monotonic() + 1800
+        for _ in range(6):
+            address, port = self._validate_ssrf_safety(url)
+            parsed = urlsplit(url)
+            connection = HTTPSConnection if parsed.scheme == "https" else HTTPConnection
+            with closing(connection(parsed.hostname, port, timeout=30)) as conn:
+                # Pin transport to the verified address and retain hostname for TLS and Host.
+                conn._create_connection = lambda *a, **kw: socket.create_connection((address, port), timeout=30)
+                path = parsed.path or "/"
+                if parsed.query:
+                    path += "?" + parsed.query
+                conn.request("GET", path, headers={"Accept-Encoding": "identity"})
+                with conn.getresponse() as response:
+                    if response.status in {301, 302, 303, 307, 308} and response.getheader("Location"):
+                        url = urljoin(url, response.getheader("Location"))
                         continue
-                    downloaded += len(chunk)
-                    if downloaded > max_bytes:
-                        out_file.close()
-                        try:
-                            os.remove(output_path)
-                        except OSError:
-                            pass
-                        raise ValueError(
-                            f"Downloaded size exceeded maximum allowed limit of {settings.slide_max_video_size_mb} MB."
-                        )
-
-                    out_file.write(chunk)
-                    if progress_callback and total_size:
-                        pct = (downloaded / total_size) * 100.0
-                        progress_callback(pct, f"Downloaded {downloaded / (1024*1024):.1f} MB")
-            res.close()
-
-            parsed = urlparse(url)
-            filename = Path(parsed.path).name or "direct_video.mp4"
-            title = Path(filename).stem.replace("_", " ").replace("-", " ").capitalize()
-
-            return VideoMetadata(
-                title=title[:200],
-                source_type="direct_url",
-                source_url=url,
-                extractor="direct",
-                filesize=downloaded,
-            )
-        finally:
-            client.close()
+                    if response.status != 200:
+                        raise ValueError(f"Media download returned HTTP {response.status}.")
+                    mime = response.getheader("Content-Type", "").lower()
+                    if mime and not mime.startswith(("video/", "application/octet-stream", "binary/octet-stream")):
+                        raise ValueError("This public link does not return a video.")
+                    total = int(response.getheader("Content-Length", "0"))
+                    if total > limit:
+                        raise ValueError("Video exceeds download limit.")
+                    size = 0
+                    destination = Path(output_path)
+                    destination.parent.mkdir(exist_ok=True, parents=True)
+                    with destination.open("xb") as output:
+                        while chunk := response.read(128 * 1024):
+                            size += len(chunk)
+                            if size > limit or time.monotonic() > deadline:
+                                raise ValueError("Download exceeded the size or time limit.")
+                            output.write(chunk)
+                            if progress_callback:
+                                progress_callback(size * 100 / total if total else 0, "Downloading media")
+                    if not size or (total and size != total):
+                        raise ValueError("Incomplete media file.")
+                    meta.filesize = size
+                    return meta
+        raise ValueError("Too many redirects.")

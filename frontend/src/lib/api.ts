@@ -9,8 +9,20 @@ api.interceptors.request.use((config) => {
   return config
 })
 
+const mediaTickets = new Map<string, { token: string; expires: number }>()
+export async function prepareMedia(videoId: string) {
+  const current = mediaTickets.get(videoId)
+  if (!current || current.expires < Date.now() / 1000 + 60) {
+    const { data } = await api.post('/videos/' + videoId + '/media-ticket')
+    mediaTickets.set(videoId, data)
+  }
+}
+export function clearMedia() {
+  mediaTickets.clear()
+}
+
 export function mediaUrl(videoId: string) {
-  const token = localStorage.getItem('videomind_token') || ''
+  const token = mediaTickets.get(videoId)?.token || ''
   return `${API_URL}/api/videos/${videoId}/media?token=${encodeURIComponent(token)}`
 }
 
@@ -28,23 +40,13 @@ export async function downloadExport(videoId: string, kind: string, fmt: string,
 }
 
 export function slideImageUrl(videoId: string, slideId: number) {
-  const token = localStorage.getItem('videomind_token') || ''
+  const token = mediaTickets.get(videoId)?.token || ''
   return `${API_URL}/api/videos/${videoId}/slides/${slideId}/image?token=${encodeURIComponent(token)}`
 }
 
 export function slideThumbnailUrl(videoId: string, slideId: number) {
-  const token = localStorage.getItem('videomind_token') || ''
+  const token = mediaTickets.get(videoId)?.token || ''
   return `${API_URL}/api/videos/${videoId}/slides/${slideId}/thumbnail?token=${encodeURIComponent(token)}`
-}
-
-export function slidePdfUrl(videoId: string) {
-  const token = localStorage.getItem('videomind_token') || ''
-  return `${API_URL}/api/videos/${videoId}/slides/export.pdf?token=${encodeURIComponent(token)}`
-}
-
-export function slideZipUrl(videoId: string) {
-  const token = localStorage.getItem('videomind_token') || ''
-  return `${API_URL}/api/videos/${videoId}/slides/export.zip?token=${encodeURIComponent(token)}`
 }
 
 export async function downloadSlidePdf(videoId: string, title = 'slides') {
@@ -73,3 +75,16 @@ export async function downloadSlideZip(videoId: string, title = 'slides') {
   URL.revokeObjectURL(url)
 }
 
+api.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    if (error.response?.data instanceof Blob) {
+      try {
+        error.response.data = JSON.parse(await error.response.data.text())
+      } catch {
+        error.message = 'Unable to download this file.'
+      }
+    }
+    return Promise.reject(error)
+  },
+)

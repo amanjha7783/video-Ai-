@@ -36,6 +36,8 @@ class Video(Base):
     duration = Column(Float, nullable=True)
     language = Column(String(20), nullable=True)
     status = Column(String(30), default="queued", nullable=False, index=True)
+    stage = Column(String(40))
+    progress = Column(Float)
     rag_status = Column(String(30), default="pending", nullable=False)
     error_message = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -76,6 +78,7 @@ class Translation(Base):
     video_id = Column(String(36), ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
     language = Column(String(20), nullable=False)
     segments = Column(JSON, nullable=False)
+    stale = Column(Boolean, nullable=False, server_default="0")
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -133,6 +136,10 @@ class Slide(Base):
     width = Column(Integer, nullable=True)
     height = Column(Integer, nullable=True)
     perceptual_hash = Column(String(64), nullable=True)
+    ocr_text = Column(Text)
+    content_hash = Column(String(64))
+    section_start = Column(Float)
+    included = Column(Boolean, nullable=False, server_default="1")
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
     video = relationship("Video", back_populates="slides")
 
@@ -156,3 +163,26 @@ class SlideExtractionJob(Base):
     completed_at = Column(DateTime(timezone=True), nullable=True)
     video = relationship("Video", back_populates="slide_jobs")
 
+
+
+class LectureNote(Base):
+    __tablename__ = "lecture_notes"
+    video_id = Column(String(36), ForeignKey("videos.id", ondelete="CASCADE"), primary_key=True)
+    language = Column(String(20), primary_key=True)
+    signature = Column(String(64), nullable=False)
+    content = Column(JSON, nullable=False)
+
+
+class BoardVector(Base):
+    __tablename__ = "board_vectors"
+    slide_id = Column(Integer, ForeignKey("slides.id", ondelete="CASCADE"), primary_key=True)
+    embedding = Column(embedding_type, nullable=False)
+
+
+class GenerationDraft(Base):
+    __tablename__ = "generation_drafts"
+    video_id = Column(String(36), ForeignKey("videos.id", ondelete="CASCADE"), primary_key=True)
+    task = Column(String(20), primary_key=True)
+    language = Column(String(20), primary_key=True)
+    signature = Column(String(64), nullable=False)
+    items = Column(JSON, nullable=False)

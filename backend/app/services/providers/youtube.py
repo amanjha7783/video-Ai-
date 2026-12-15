@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import os
 import shutil
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from app.core.config import settings
-from app.services.providers.base import BaseVideoProvider, VideoMetadata
+from app.services.providers.base import BaseVideoProvider, VideoMetadata, transfer_guard
 
 
 class YouTubeProvider(BaseVideoProvider):
@@ -48,7 +47,7 @@ class YouTubeProvider(BaseVideoProvider):
         """Check availability of yt-dlp and JS runtimes (Deno, Node, etc.)."""
         has_yt_dlp = False
         try:
-            import yt_dlp
+            import yt_dlp  # noqa: F401
             has_yt_dlp = True
         except ImportError:
             pass
@@ -86,20 +85,15 @@ class YouTubeProvider(BaseVideoProvider):
         if output_template:
             opts["outtmpl"] = output_template
 
-        if progress_callback:
-            def hook(d: dict[str, Any]) -> None:
-                status = d.get("status")
-                if status == "downloading":
-                    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                    downloaded = d.get("downloaded_bytes", 0)
-                    pct = (downloaded / total * 100.0) if total > 0 else 0.0
-                    speed = d.get("speed")
-                    speed_str = f" @ {speed / (1024*1024):.1f} MB/s" if speed else ""
-                    progress_callback(pct, f"Downloading video: {pct:.1f}%{speed_str}")
-                elif status == "finished":
-                    progress_callback(100.0, "Video download completed")
-
-            opts["progress_hooks"] = [hook]
+        opts["progress_hooks"] = [transfer_guard(max_bytes, progress_callback)]
+        opts["socket_timeout"] = 30
+        opts["retries"] = 2
+        opts["noplaylist"] = True
+        opts["match_filter"] = lambda info, *, incomplete=False: (
+            "Live, restricted or protected streams are unsupported"
+            if info.get("is_live") or info.get("has_drm") or info.get("availability") in
+            {"private", "subscriber_only", "premium_only", "needs_auth"} else None
+        )
 
         return opts
 
@@ -110,6 +104,7 @@ class YouTubeProvider(BaseVideoProvider):
             raise RuntimeError("yt-dlp is not installed. Please install it with pip.") from exc
 
         video_id = self.extract_video_id(url)
+        url = f"https://www.youtube.com/watch?v={video_id}"
         opts = self._get_ydl_opts()
         opts["extract_flat"] = True
 
@@ -158,6 +153,7 @@ class YouTubeProvider(BaseVideoProvider):
             raise RuntimeError("yt-dlp is not installed. Please install it with pip.") from exc
 
         video_id = self.extract_video_id(url)
+        url = f"https://www.youtube.com/watch?v={video_id}"
         out_path = Path(output_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -184,7 +180,7 @@ class YouTubeProvider(BaseVideoProvider):
                     expected_mp4.rename(out_path)
                 elif not out_path.exists():
                     # Check if another extension was produced
-                    candidates = list(out_path.parent.glob(f"{out_path.stem}.*"))
+                    candidates = [p for p in out_path.parent.glob(f"{out_path.stem}.*") if p.suffix in {".mkv", ".mp4", ".webm", ".mov"}]
                     if candidates:
                         candidates[0].rename(out_path)
                     else:

@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from app.core.config import settings
-from app.services.providers.base import BaseVideoProvider, VideoMetadata
+from app.services.providers.base import BaseVideoProvider, VideoMetadata, transfer_guard
 
 
 class GenericExtractorProvider(BaseVideoProvider):
@@ -34,7 +33,7 @@ class GenericExtractorProvider(BaseVideoProvider):
 
         # Known common domains supported by yt-dlp
         supported_domains = ["vimeo.com", "dailymotion.com", "dai.ly", "ted.com", "coursera.org", "bilibili.com", "archive.org"]
-        return any(hostname.endswith(d) for d in supported_domains)
+        return any(hostname == d or hostname.endswith("." + d) for d in supported_domains)
 
     def get_metadata(self, url: str) -> VideoMetadata:
         try:
@@ -92,16 +91,15 @@ class GenericExtractorProvider(BaseVideoProvider):
             "no_warnings": True,
         }
 
-        if progress_callback:
-            def hook(d: dict[str, Any]) -> None:
-                if d.get("status") == "downloading":
-                    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                    downloaded = d.get("downloaded_bytes", 0)
-                    pct = (downloaded / total * 100.0) if total > 0 else 0.0
-                    progress_callback(pct, f"Downloading video: {pct:.1f}%")
-                elif d.get("status") == "finished":
-                    progress_callback(100.0, "Download completed")
-            opts["progress_hooks"] = [hook]
+        opts["progress_hooks"] = [transfer_guard(max_bytes, progress_callback)]
+        opts["socket_timeout"] = 30
+        opts["retries"] = 2
+        opts["noplaylist"] = True
+        opts["match_filter"] = lambda info, *, incomplete=False: (
+            "Live, restricted or protected streams are unsupported"
+            if info.get("is_live") or info.get("has_drm") or info.get("availability") in
+            {"private", "subscriber_only", "premium_only", "needs_auth"} else None
+        )
 
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -115,7 +113,7 @@ class GenericExtractorProvider(BaseVideoProvider):
                         out_path.unlink()
                     expected_mp4.rename(out_path)
                 elif not out_path.exists():
-                    candidates = list(out_path.parent.glob(f"{out_path.stem}.*"))
+                    candidates = [p for p in out_path.parent.glob(f"{out_path.stem}.*") if p.suffix in {".mkv", ".mp4", ".webm", ".mov"}]
                     if candidates:
                         candidates[0].rename(out_path)
                     else:
