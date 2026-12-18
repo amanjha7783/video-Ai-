@@ -1,59 +1,121 @@
+# Local deployment, loopback-only. Production and existing-volume migration:
+# docs/deployment.md. Only the backend builds the shared API/worker image.
+x-runtime: &runtime
+  image: ${VIDEOMIND_IMAGE:-videomind-api:local}
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:size=128m,mode=1777,nosuid,nodev
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 256
+  stop_grace_period: 45s
+  volumes:
+    - media:/app/storage
+    - model_cache:/home/videomind/.cache
+  depends_on:
+    db:
+      condition: service_healthy
+  environment:
+    ENVIRONMENT: ${ENVIRONMENT:-development}
+    DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://videomind_app:${APP_DB_PASSWORD:?Generate APP_DB_PASSWORD as hex}@db:5432/videomind}
+    DB_POOL_SIZE: ${DB_POOL_SIZE:-3}
+    DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-2}
+    DB_POOL_TIMEOUT_SECONDS: ${DB_POOL_TIMEOUT_SECONDS:-10}
+    SECRET_KEY: ${SECRET_KEY:?Generate SECRET_KEY}
+    CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+    WORKER_MODE: external
+    JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-120}
+    JOB_TIMEOUT_SECONDS: ${JOB_TIMEOUT_SECONDS:-21600}
+    JOB_MAX_ATTEMPTS: ${JOB_MAX_ATTEMPTS:-3}
+    MAX_ACTIVE_JOBS_PER_USER: ${MAX_ACTIVE_JOBS_PER_USER:-4}
+    MAX_STORAGE_MB_PER_USER: ${MAX_STORAGE_MB_PER_USER:-2048}
+    RETENTION_DAYS: ${RETENTION_DAYS:-0}
+    RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-90}
+    STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+    SUPABASE_URL: ${SUPABASE_URL:-}
+    SUPABASE_BUCKET: ${SUPABASE_BUCKET:-videomind-private}
+    SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+    SUPABASE_MAX_OBJECT_MB: ${SUPABASE_MAX_OBJECT_MB:-50}
+    MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
+    ISOLATED_EXTRACTOR_EGRESS: ${ISOLATED_EXTRACTOR_EGRESS:-false}
+    SLIDES_ENABLED: ${SLIDES_ENABLED:-true}
+    SLIDE_SAMPLE_FPS: ${SLIDE_SAMPLE_FPS:-1.0}
+    SLIDE_OUTPUT_WIDTH: ${SLIDE_OUTPUT_WIDTH:-1280}
+    SLIDE_MIN_INTERVAL_SECONDS: ${SLIDE_MIN_INTERVAL_SECONDS:-1.5}
+    SLIDE_MAX_VIDEO_SIZE_MB: ${SLIDE_MAX_VIDEO_SIZE_MB:-500}
+    SLIDE_MAX_DURATION_MINUTES: ${SLIDE_MAX_DURATION_MINUTES:-240}
+    SLIDE_MAX_CONCURRENT_JOBS: ${SLIDE_MAX_CONCURRENT_JOBS:-1}
+    OCR_BACKEND: ${OCR_BACKEND:-tesseract}
+    OCR_LANGUAGES: ${OCR_LANGUAGES:-eng}
+    WHISPER_MODEL: ${WHISPER_MODEL:-base}
+    WHISPER_DEVICE: cpu
+    WHISPER_COMPUTE_TYPE: int8
+    WHISPER_THREADS: ${WHISPER_THREADS:-4}
+    WHISPER_CHUNK_SECONDS: ${WHISPER_CHUNK_SECONDS:-300}
+    WHISPER_WORD_TIMESTAMPS: ${WHISPER_WORD_TIMESTAMPS:-false}
+    EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+    EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-384}
+    LLM_API_KEY: ${LLM_API_KEY:-}
+    LLM_BASE_URL: ${LLM_BASE_URL:-}
+    LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+    LLM_LOCAL_MODEL: ""
+
 services:
   db:
     image: pgvector/pgvector:pg16
+    restart: unless-stopped
     environment:
       POSTGRES_DB: videomind
       POSTGRES_USER: videomind
-      POSTGRES_PASSWORD: videomind_local_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate POSTGRES_PASSWORD}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Generate APP_DB_PASSWORD as hex}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./deploy/init-postgres.sql:/docker-entrypoint-initdb.d/10-videomind.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U videomind -d videomind"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "videomind", "-d", "videomind"]
       interval: 5s
       timeout: 5s
       retries: 20
 
   backend:
+    <<: *runtime
     build: ./backend
-    environment:
-      DATABASE_URL: postgresql+psycopg://videomind:videomind_local_password@db:5432/videomind
-      SECRET_KEY: ${SECRET_KEY:-change-this-before-deployment}
-      UPLOADS_DIR: /app/storage/uploads
-      SLIDES_DIR: /app/storage/slides
-      TEMP_DIR: /app/storage/temp
-      SLIDES_ENABLED: ${SLIDES_ENABLED:-true}
-      OCR_BACKEND: ${OCR_BACKEND:-tesseract}
-      OCR_LANGUAGES: ${OCR_LANGUAGES:-eng}
-      SLIDE_SAMPLE_FPS: ${SLIDE_SAMPLE_FPS:-1.0}
-      SLIDE_OUTPUT_WIDTH: ${SLIDE_OUTPUT_WIDTH:-1280}
-      SLIDE_MIN_INTERVAL_SECONDS: ${SLIDE_MIN_INTERVAL_SECONDS:-1.5}
-      SLIDE_MAX_VIDEO_SIZE_MB: ${SLIDE_MAX_VIDEO_SIZE_MB:-500}
-      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}
-      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
-      WHISPER_MODEL: ${WHISPER_MODEL:-base}
-      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
-      EMBEDDING_DIMENSIONS: 384
-      CORS_ORIGINS: http://localhost:5173
     ports:
-      - "8000:8000"
-    volumes:
-      - ./storage:/app/storage
-      - model_cache:/root/.cache/huggingface
-    depends_on:
-      db:
-        condition: service_healthy
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/ready', timeout=4).close()"]
+      interval: 15s
+      timeout: 6s
+      retries: 6
+      start_period: 25s
+
+  worker:
+    <<: *runtime
+    pull_policy: never
+    command: ["python", "-m", "app.worker"]
 
   frontend:
-    build: ./frontend
-    environment:
-      VITE_API_URL: http://localhost:8000
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+        VITE_STORAGE_ORIGIN: ${VITE_STORAGE_ORIGIN:-}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     ports:
-      - "5173:5173"
+      - "127.0.0.1:${WEB_PORT:-5173}:8080"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   postgres_data:
+  media:
   model_cache:

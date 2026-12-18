@@ -2,63 +2,108 @@ from __future__ import annotations
 
 import json
 import logging
-import time
+import re
+import tempfile
 import threading
+import time
+import uuid
 from collections import deque
 from contextlib import asynccontextmanager
-import tempfile
-import re
-import shutil
-import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from io import BytesIO
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy.orm import Session
+from sqlalchemy import text, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session, defer
 
+from app import learning, storage
 from app.core.config import settings
 from app.database import SessionLocal, get_db, init_db
+from app.jobs import (
+    ACTIVE,
+    LeaseLost,
+    check_capacity,
+    enqueue,
+    fence_worker,
+    lock_owner,
+    resume_jobs,
+    start_pool,
+    usage,
+    worker_online,
+    worker_session,
+)
 from app.models import (
     Chapter,
     ChatMessage,
+    LearningTask,
     LectureNote,
+    LocalCleanup,
+    NoteEdit,
+    ProcessingJob,
     Slide,
     SlideExtractionJob,
-    Summary,
+    StoredObject,
     StudyMaterial,
+    Summary,
     TranscriptChunk,
     TranscriptSegment,
     Translation,
     User,
     Video,
 )
-from app.security import create_access_token, get_current_user, hash_password, verify_password
-from app.services.llm import generate, provider
-from app.services.languages import output_language
+from app.security import (
+    access_subject,
+    create_access_token,
+    get_current_user,
+    hash_password,
+    needs_rehash,
+    verify_password,
+)
 from app.services import generation
-from app.services.translation import caption_batch, local_translation, translate_study_items
-from app.services.media import extract_audio
-from app.services.notes import get_notes, selected_boards
 from app.services.documents import lecture_document, text_pdf
-from app.services.slide_export import generate_slide_pdf, generate_slide_zip
+from app.services.languages import output_language
+from app.services.llm import generate, provider
+from app.services.media import extract_audio, save_upload
+from app.services.notes import get_notes, selected_boards
 from app.services.providers.registry import get_provider, get_system_capabilities
-from app.services.rag import index_video, retrieve, transcript_segments, followup_query
+from app.services.quick_notes import quick_notes_pdf
+from app.services.rag import (
+    followup_query,
+    index_video,
+    prepare_index,
+    replace_index,
+    retrieve,
+    transcript_segments,
+)
+from app.services.slide_export import generate_slide_pdf, generate_slide_zip
+from app.services.slide_extractor import get_video_info
 from app.services.slide_pipeline import (
-    SLIDES_DIR,
     get_video_slides_dir,
     run_slide_extraction_job,
 )
-from app.services.slide_extractor import get_video_info
 from app.services.subtitles import make_subtitles
 from app.services.transcription import transcribe_audio
+from app.services.translation import (
+    caption_batch,
+    local_translation,
+    translate_study_items,
+)
 from app.services.youtube import extract_youtube_id, fetch_youtube_transcript
+
+# FastAPI markers are shared. The request-scoped session and user are resolved per call.
+DB_SESSION = Depends(get_db)
+SIGNED_IN_USER = Depends(get_current_user)
+OPTIONAL_BEARER = Depends(HTTPBearer(auto_error=False))
+MEDIA_FILE = File(...)
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 UPLOADS_DIR = Path(settings.uploads_dir)
@@ -67,70 +112,104 @@ if not UPLOADS_DIR.is_absolute():
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 log = logging.getLogger(__name__)
-_slots = threading.BoundedSemaphore(max(1, settings.slide_max_concurrent_jobs))
 _requests = {}
 
 
 def process_jobs(video_id, job_id=None, process_video=False):
-    """Durable source of truth is the DB. A single API process runs bounded workers."""
-    with _slots:
-        with SessionLocal() as db:
-            video = db.get(Video, video_id)
-            if not video:
-                return
-            youtube = video.source_type == "youtube"
-            queued = video.status in {"queued", "processing"}
-        if process_video and queued:
-            (_process_youtube_video if youtube else _process_uploaded_video)(video_id)
-        if job_id and settings.slides_enabled:
-            with SessionLocal() as db:
-                job = db.get(SlideExtractionJob, job_id)
-                if not job or job.status not in {"pending", "processing"}:
-                    return
-                cfg = job.settings_json or {}
-            run_slide_extraction_job(video_id, job_id, cfg)
-        log.info(json.dumps({"event": "job_finished", "video_id": video_id, "job_id": job_id}))
-
-
-def resume_jobs():
     with SessionLocal() as db:
-        pending = {r.id for r in db.query(Video.id).filter(Video.status.in_(["queued", "processing"]))}
-        jobs = (
-            db.query(SlideExtractionJob.video_id, SlideExtractionJob.id)
-            .filter(SlideExtractionJob.status.in_(["pending", "processing"]))
-            .all()
-        )
-    for vid, jid in jobs:
-        process_jobs(vid, jid, vid in pending)
-        pending.discard(vid)
-    for vid in pending:
-        process_jobs(vid, process_video=True)
+        video = db.get(Video, video_id)
+        if not video:
+            return
+        youtube = video.source_type == "youtube"
+        queued = video.status in {"queued", "processing"}
+    if process_video and queued:
+        (_process_youtube_video if youtube else _process_uploaded_video)(video_id)
+    if job_id and settings.slides_enabled:
+        with SessionLocal() as db:
+            job = db.get(SlideExtractionJob, job_id)
+            if not job or job.video_id != video_id or job.status not in {"pending", "processing"}:
+                return
+            cfg = job.settings_json or {}
+        run_slide_extraction_job(video_id, job_id, cfg)
+    log.info(json.dumps({"event": "job_finished", "video_id": video_id, "job_id": job_id}))
+
+
+def validate_runtime():
+    if settings.environment == "production":
+        if len(settings.secret_key) < 32 or settings.secret_key.startswith(("change-this", "replace-this")):
+            raise RuntimeError("Set a strong SECRET_KEY for production.")
+        if not settings.cors_origin_list or any(
+            urlparse(origin).scheme != "https" or not urlparse(origin).hostname or "*" in origin
+            for origin in settings.cors_origin_list
+        ):
+            raise RuntimeError("Use explicit HTTPS CORS origins in production.")
+        if settings.worker_mode != "external":
+            raise RuntimeError("Production requires a separate worker (WORKER_MODE=external).")
+    if settings.storage_backend == "supabase":
+        from app.storage import bucket
+        bucket().verify_private()
 
 
 @asynccontextmanager
 async def lifespan(app):
-    if settings.environment == "production" and (
-        len(settings.secret_key) < 32 or settings.secret_key.startswith(("change-this", "replace-this"))
-    ):
-        raise RuntimeError("Set a strong SECRET_KEY for production.")
+    validate_runtime()
     init_db()
-    threading.Thread(target=resume_jobs, name="resume-video-jobs", daemon=True).start()
-    yield
+    resume_jobs()
+    stop = threading.Event()
+    workers = start_pool(stop) if settings.worker_mode == "embedded" else []
+    try:
+        yield
+    finally:
+        stop.set()
+        for worker in workers:
+            worker.join(timeout=3)
 
 
+api = APIRouter(max_body_size=16 * 1024**2)
 app = FastAPI(
     lifespan=lifespan,
+    max_body_size=16 * 1024**2,
     title="VideoMind AI API",
     version="1.0.0",
-    description="Multilingual video transcription, translation, summarization, and RAG-based learning API.",
+    description=(
+        "Use /api/v1 for new clients. The /api routes are compatible aliases. "
+        "For queued study and document operations, send Prefer: respond-async and follow "
+        "the Location header on HTTP 202 with the same bearer authorization."
+    ),
 )
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+
+class VideoResponse(BaseModel):
+    id: str
+    title: str
+    source_type: str
+    source_url: str | None
+    thumbnail_url: str | None
+    duration: float | None
+    language: str | None
+    status: str
+    rag_status: str
+    stage: str | None
+    progress: float
+    error_message: str | None
+    created_at: str | None
+
+
+class UsageResponse(BaseModel):
+    used_bytes: int
+    reserved_bytes: int
+    limit_bytes: int
+    unmeasured_files: int
+    active_jobs: int
+    job_limit: int
+    resumable_max_bytes: int
+
+
+class Readiness(BaseModel):
+    status: str
+    worker_mode: str
+    worker_online: bool
+    storage: str
 
 
 class AuthRequest(BaseModel):
@@ -154,6 +233,7 @@ class SummaryRequest(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    chapter: int | None = Field(default=None, ge=1, le=10000)
     question: str = Field(min_length=2, max_length=5000)
     language: str = Field(default="auto", max_length=30)
     top_k: int = Field(default=5, ge=1, le=12)
@@ -169,10 +249,12 @@ class StudyRequest(BaseModel):
 
 
 class TranscriptUpdate(BaseModel):
+    revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     segments: list[dict[str, Any]] = Field(min_length=1, max_length=50000)
 
 
 class SearchRequest(BaseModel):
+    chapter: int | None = Field(default=None, ge=1, le=10000)
     query: str = Field(min_length=2, max_length=1000)
     top_k: int = Field(default=8, ge=1, le=20)
 
@@ -187,6 +269,14 @@ class NotesRequest(BaseModel):
 
 class BoardSelection(BaseModel):
     included: bool
+
+
+class SectionEdit(BaseModel):
+    language: str = Field(default="original", pattern=r"^[a-zA-Z-]{2,20}$")
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    section: int = Field(ge=0)
+    title: str = Field(min_length=1, max_length=240)
+    explanation: str = Field(min_length=1, max_length=12000)
 
 
 class SlideExtractSettings(BaseModel):
@@ -214,7 +304,7 @@ def _video_dict(video: Video) -> dict[str, Any]:
         "language": video.language,
         "status": video.status,
         "rag_status": video.rag_status,
-        "stage": video.stage if video.status == "processing" else video.status,
+        "stage": video.stage if video.status == "processing" or video.stage == "retrying" else video.status,
         "progress": 100 if video.status == "ready" else video.progress or 0,
         "error_message": video.error_message,
         "created_at": video.created_at.isoformat() if video.created_at else None,
@@ -222,7 +312,8 @@ def _video_dict(video: Video) -> dict[str, Any]:
 
 
 def _get_video(db: Session, video_id: str, user: User) -> Video:
-    video = db.query(Video).filter(Video.id == video_id, Video.user_id == user.id).first()
+    video = db.query(Video).options(defer(Video.original_segments)).filter(
+        Video.id == video_id, Video.user_id == user.id).first()
     if not video:
         raise HTTPException(status_code=404, detail="Video not found")
     return video
@@ -231,11 +322,9 @@ def _get_video(db: Session, video_id: str, user: User) -> Video:
 def _save_segments(
     db: Session, video: Video, segments: list[dict[str, Any]], language: str | None, duration: float | None = None
 ) -> None:
-    db.query(TranscriptSegment).filter(TranscriptSegment.video_id == video.id).delete()
-    db.query(LectureNote).filter_by(video_id=video.id).delete()
-    db.query(Translation).filter_by(video_id=video.id).update({"stale": True})
     video.error_message = None
     clean_segments = []
+    rows = []
     for index, segment in enumerate(segments):
         text = str(segment.get("text", "")).strip()
         if not text:
@@ -243,7 +332,7 @@ def _save_segments(
         start = max(0.0, float(segment.get("start", 0)))
         end = max(start, float(segment.get("end", start)))
         clean_segments.append({"text": text, "start": start, "end": end, "speaker": segment.get("speaker")})
-        db.add(
+        rows.append(
             TranscriptSegment(
                 video_id=video.id,
                 segment_index=len(clean_segments) - 1,
@@ -251,8 +340,24 @@ def _save_segments(
                 start=start,
                 end=end,
                 speaker=segment.get("speaker"),
+                confidence=segment.get("confidence"),
+                words=segment.get("words"),
             )
         )
+    # Inference must not hold SQLite's single write lock (including against
+    # lease heartbeats). Publish the new transcript and its index together.
+    try:
+        chunks = prepare_index(clean_segments) if clean_segments else []
+    except (RuntimeError, OSError, ValueError, ImportError, MemoryError, TypeError) as exc:
+        log.warning(json.dumps({"event": "embedding_failed", "error": type(exc).__name__}))
+        chunks = []
+    fence_worker(db)
+    db.query(TranscriptSegment).filter(TranscriptSegment.video_id == video.id).delete()
+    db.query(LectureNote).filter_by(video_id=video.id).delete()
+    db.query(Translation).filter_by(video_id=video.id).update({"stale": True})
+    db.add_all(rows)
+    if video.original_segments is None and clean_segments:
+        video.original_segments = clean_segments
     video.language = language or video.language or "unknown"
     video.duration = duration or video.duration or (clean_segments[-1]["end"] if clean_segments else None)
     db.flush()
@@ -265,18 +370,20 @@ def _save_segments(
         return
     try:
         with db.begin_nested():
-            index_video(db, video, clean_segments)
-        video.rag_status = "indexed"
-    except Exception:  # transcription should remain available when embedding setup is incomplete
+            replace_index(db, video, chunks)
+    except SQLAlchemyError:
         db.query(TranscriptChunk).filter(TranscriptChunk.video_id == video.id).delete()
-        video.rag_status = "indexing_failed"
+        chunks = []
+    video.rag_status = "indexed" if chunks else "indexing_failed"
+    if not chunks:
         video.error_message = "Semantic model unavailable. Keyword search is active."
     video.status = "ready"
     db.commit()
 
 
 def _process_uploaded_video(video_id: str) -> None:
-    db = SessionLocal()
+    validated = False
+    db = worker_session()
     try:
         video = db.query(Video).filter(Video.id == video_id).first()
         if not video:
@@ -295,14 +402,20 @@ def _process_uploaded_video(video_id: str) -> None:
                 info = get_video_info(str(temp))
                 if not 0 < info["duration"] <= settings.slide_max_duration_minutes * 60:
                     raise ValueError("Duration limit exceeded.")
+                lock_owner(db, video.user_id)
+                fence_worker(db)
+                check_capacity(db, video.user_id, temp.stat().st_size, new_job=False)
+                video.size_bytes = temp.stat().st_size
                 video.media_filename = video.id + suffix
                 video.title = meta.title[:500]
                 temp.replace(UPLOADS_DIR / video.media_filename)
+                storage.mirror(db, video, "media", video.media_filename, UPLOADS_DIR / video.media_filename)
                 db.commit()
-            video_path = UPLOADS_DIR / video.media_filename
+            video_path = storage.asset_path(UPLOADS_DIR, video.media_filename)
             info = get_video_info(str(video_path))
             if not 0 < info["duration"] <= settings.slide_max_duration_minutes * 60:
                 raise ValueError("Duration limit exceeded.")
+            validated = True
             video.stage = "extracting audio"
             video.progress = 20
             video.duration = info["duration"]
@@ -323,23 +436,32 @@ def _process_uploaded_video(video_id: str) -> None:
             video.progress = 95
             db.commit()
             _save_segments(db, video, segments, language, video.duration or duration)
+    except LeaseLost:
+        raise
     except Exception as exc:
-        log.warning(json.dumps({"event": "transcript_failed", "video_id": video_id, "error": type(exc).__name__}))
         db.rollback()
-        video = db.query(Video).filter(Video.id == video_id).first()
-        if video:
-            # Set status to "ready" so slide extraction and other features
-            # still work even when transcription fails.
-            video.status = "ready" if video.media_filename or video.source_type == "youtube" else "failed"
-            video.rag_status = "unavailable"
-            video.error_message = "Transcript unavailable. Check the media, audio track and speech model."
-            db.commit()
+        video = db.get(Video, video_id)
+        if not video:
+            return
+        # A missing audio track is not a bad video. Keep its gallery available.
+        if not validated:
+            if not video.media_filename and not isinstance(exc, (ValueError, HTTPException)):
+                raise
+            video.status, video.rag_status = "failed", "unavailable"
+            video.error_message = "Invalid or inaccessible media. Check the format, size and duration."
+        elif isinstance(exc, (SQLAlchemyError, OSError, TimeoutError)):
+            raise
+        else:
+            video.status, video.rag_status = "ready", "unavailable"
+            video.error_message = "Transcript unavailable. Check the audio track and speech model."
+        db.commit()
+        log.warning(json.dumps({"event": "transcript_failed", "video_id": video_id, "error": type(exc).__name__}))
     finally:
         db.close()
 
 
 def _process_youtube_video(video_id: str) -> None:
-    db = SessionLocal()
+    db = worker_session()
     try:
         video = db.query(Video).filter(Video.id == video_id).first()
         if not video or not video.source_url:
@@ -351,7 +473,8 @@ def _process_youtube_video(video_id: str) -> None:
         youtube_id = extract_youtube_id(video.source_url)
         try:
             segments, language = fetch_youtube_transcript(youtube_id)
-        except Exception:
+        except Exception as exc:
+            log.exception(json.dumps({"event": "captions_unavailable", "error": type(exc).__name__}), exc_info=False)
             # Transcript fetch failed — set video to "ready" with an informational
             # message so slide extraction and other features still work.
             video = db.query(Video).filter(Video.id == video_id).first()
@@ -373,8 +496,10 @@ def _process_youtube_video(video_id: str) -> None:
         video.title = f"YouTube video {youtube_id}"
         video.thumbnail_url = f"https://img.youtube.com/vi/{youtube_id}/hqdefault.jpg"
         _save_segments(db, video, segments, language)
+    except (LeaseLost, SQLAlchemyError):
+        raise
     except Exception as exc:
-        log.warning(json.dumps({"event": "transcript_failed", "video_id": video_id, "error": type(exc).__name__}))
+        log.exception(json.dumps({"event": "transcript_failed", "video_id": video_id, "error": type(exc).__name__}), exc_info=False)
         db.rollback()
         video = db.query(Video).filter(Video.id == video_id).first()
         if video:
@@ -432,10 +557,44 @@ def _require_llm() -> None:
         )
 
 
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, exc):
+    # FastAPI's default validation response may echo a password or the whole transcript.
+    return JSONResponse({"detail": [{"loc": list(e["loc"]), "msg": e["msg"]} for e in exc.errors()]}, 422)
+
+
+@app.exception_handler(storage.StorageError)
+async def storage_unavailable(request, exc):
+    return JSONResponse({"detail": "Private storage unavailable. Check the object or retry later."}, 503)
+
+
 @app.middleware("http")
 async def protect_resources(request, call_next):
-    if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        if request.url.path == "/api/videos/upload":
+    started = time.monotonic()
+    correlation = uuid.uuid4().hex
+    try:
+        response = await _dispatch(request, call_next)
+    except Exception as exc:
+        # Log the class only. Exception strings can contain media links and credentials.
+        log.exception(json.dumps({"event": "request_failed", "request_id": correlation, "error": type(exc).__name__}), exc_info=False)
+        response = JSONResponse({"detail": "Request failed. Refer to the request ID for support."}, 500)
+    response.headers["X-Request-ID"] = correlation
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "private, no-store"
+    log.info(json.dumps({"event": "http", "request_id": correlation, "method": request.method,
+                         "route": getattr(request.scope.get("route"), "path", "unmatched"),
+                         "status": response.status_code, "ms": round((time.monotonic() - started) * 1000, 1)}))
+    return response
+
+
+async def _dispatch(request, call_next):
+    upload = request.url.path.rstrip("/") in {"/api/videos/upload", "/api/v1/videos/upload"}
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} or request.url.path.endswith(
+        ("/notes/quick.pdf", "/export", "/export.pdf", "/export.zip")
+    ):
+        if upload:
             length = request.headers.get("content-length", "")
             if length.isdigit() and int(length) > (settings.max_upload_mb + 1) * 1024**2:
                 return JSONResponse({"detail": "Upload exceeds configured limit."}, status_code=413)
@@ -451,15 +610,77 @@ async def protect_resources(request, call_next):
         if len(window) >= settings.rate_limit_per_minute:
             return JSONResponse({"detail": "Too many requests. Please retry shortly."}, status_code=429)
         window.append(now)
-    response = await call_next(request)
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    if request.url.path.startswith("/api/videos"):
-        response.headers["Cache-Control"] = "private, no-store"
-    return response
+    if request.method == "POST" and upload:
+        # FastAPI parses multipart data before resolving route dependencies.
+        # Reject unsigned requests before allocating the upload spool. The
+        # normal dependency still checks that the account exists.
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        try:
+            access_subject(token if scheme.lower() == "bearer" else "")
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, 401, headers=exc.headers)
+    return await call_next(request)
 
 
-@app.get("/api/health")
+# Wrap middleware-generated 401, 413 and 429 responses with the same CORS policy.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Request-ID", "Location", "Retry-After"],
+)
+
+
+@api.get("/ready", response_model=Readiness)
+def ready(db: Session = DB_SESSION):
+    try:
+        db.execute(text("SELECT 1 FROM processing_jobs LIMIT 1"))
+        online = worker_online(db)
+    except SQLAlchemyError:
+        return JSONResponse({"status": "unavailable"}, status_code=503)
+    return {"status": "ready", "worker_mode": settings.worker_mode, "worker_online": online,
+            "storage": settings.storage_backend}
+
+
+@api.get("/ready/worker")
+def worker_ready(db: Session = DB_SESSION):
+    try:
+        if worker_online(db):
+            return {"status": "ready"}
+    except SQLAlchemyError:
+        pass
+    return JSONResponse({"status": "unavailable"}, status_code=503)
+
+
+@api.get("/tasks/{task_id}")
+def learning_result(task_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    return learning.result_response(db, task_id, user.id)
+
+
+@api.get("/account/usage", response_model=UsageResponse)
+def account_usage(user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    result = usage(db, user.id)
+    result["resumable_max_bytes"] = (
+        min(settings.max_upload_mb, settings.supabase_max_object_mb) * 1024**2
+        if settings.storage_backend == "supabase" else 0
+    )
+    return result
+
+
+@api.get("/account/export")
+def export_account(user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    from app.account import export_records
+
+    return StreamingResponse(
+        export_records(db, user),
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="videomind-account.ndjson"'},
+    )
+
+
+@api.get("/health")
 def health():
     return {
         "status": "ok",
@@ -469,14 +690,18 @@ def health():
     }
 
 
-@app.post("/api/auth/register")
-def register(payload: AuthRequest, db: Session = Depends(get_db)):
+@api.post("/auth/register")
+def register(payload: AuthRequest, db: Session = DB_SESSION):
     email = payload.email.lower().strip()
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
     user = User(id=str(uuid.uuid4()), email=email, password_hash=hash_password(payload.password))
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "An account with this email already exists.") from exc
     return {
         "access_token": create_access_token(user.id),
         "token_type": "bearer",
@@ -484,11 +709,15 @@ def register(payload: AuthRequest, db: Session = Depends(get_db)):
     }
 
 
-@app.post("/api/auth/login")
-def login(payload: AuthRequest, db: Session = Depends(get_db)):
+@api.post("/auth/login")
+def login(payload: AuthRequest, db: Session = DB_SESSION):
     user = db.query(User).filter(User.email == payload.email.lower().strip()).first()
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Incorrect email or password.")
+    if needs_rehash(user.password_hash):
+        db.execute(update(User).where(User.id == user.id, User.password_hash == user.password_hash)
+                   .values(password_hash=hash_password(payload.password)))
+        db.commit()
     return {
         "access_token": create_access_token(user.id),
         "token_type": "bearer",
@@ -496,168 +725,226 @@ def login(payload: AuthRequest, db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/auth/me")
-def me(user: User = Depends(get_current_user)):
+@api.get("/auth/me")
+def me(user: User = SIGNED_IN_USER):
     return {"id": user.id, "email": user.email}
 
 
-@app.post("/api/videos/upload")
-async def upload_video(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    allowed = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".mpeg", ".mpg"}
-    suffix = Path(file.filename or "video.mp4").suffix.lower()
-    if suffix not in allowed:
-        raise HTTPException(
-            status_code=415,
-            detail=f"Unsupported video extension '{suffix}'. Supported: {', '.join(sorted(allowed))}",
-        )
-    video_id = str(uuid.uuid4())
-    safe_name = f"{video_id}{suffix}"
-    destination = UPLOADS_DIR / safe_name
-    size = 0
-    try:
-        with destination.open("wb") as output:
-            while True:
-                data = await file.read(1024 * 1024)
-                if not data:
-                    break
-                size += len(data)
-                if size > settings.max_upload_mb * 1024 * 1024:
-                    raise HTTPException(
-                        status_code=413, detail=f"File exceeds the {settings.max_upload_mb} MB limit."
-                    )
-                output.write(data)
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
-    finally:
-        await file.close()
-    if not size:
-        destination.unlink(missing_ok=True)
-        raise HTTPException(400, "The uploaded file is empty.")
-    video = Video(
-        id=video_id,
-        user_id=user.id,
-        title=Path(file.filename or "Uploaded video").stem[:500],
-        source_type="upload",
-        media_filename=safe_name,
-        status="queued",
-        rag_status="pending",
-    )
+def _admit_video(db: Session, video: Video):
     db.add(video)
+    db.flush()
+    if video.media_filename:
+        storage.mirror(db, video, "media", video.media_filename, UPLOADS_DIR / video.media_filename)
+    jid = None
+    if settings.slides_enabled:
+        jid = str(uuid.uuid4())
+        db.add(SlideExtractionJob(id=jid, video_id=video.id, user_id=video.user_id,
+                                  status="pending", current_stage="queued", settings_json={}))
+    enqueue(db, video, speech=True, slide_id=jid)
+    db.flush()
+    result = _video_dict(video)
     db.commit()
+    return result
 
-    if not settings.slides_enabled:
-        background_tasks.add_task(process_jobs, video.id, None, True)
-        return _video_dict(video)
-    # Auto-trigger slide extraction alongside transcription
-    slide_job_id = str(uuid.uuid4())
-    slide_job = SlideExtractionJob(
-        id=slide_job_id,
-        video_id=video.id,
-        user_id=user.id,
-        status="pending",
-        progress=0.0,
-        current_stage="queued",
-        settings_json={},
-    )
-    db.add(slide_job)
+
+ALLOWED_UPLOADS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".mpeg", ".mpg", ".m4v"}
+
+
+class UploadReservation(BaseModel):
+    filename: str = Field(min_length=1, max_length=500)
+    size_bytes: int = Field(gt=0)
+
+
+@api.post("/uploads")
+def reserve_upload(payload: UploadReservation, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    if settings.storage_backend != "supabase":
+        raise HTTPException(409, "Cloud upload is disabled. Use the multipart upload endpoint.")
+    suffix = Path(payload.filename).suffix.lower()
+    if suffix not in ALLOWED_UPLOADS:
+        raise HTTPException(415, "Unsupported video format.")
+    limit = min(settings.max_upload_mb, settings.supabase_max_object_mb) * 1024**2
+    if payload.size_bytes > limit:
+        raise HTTPException(413, "File exceeds the private bucket limit.")
+    lock_owner(db, user.id)
+    check_capacity(db, user.id, payload.size_bytes)
+    pending = db.query(StoredObject).filter_by(user_id=user.id, state="ticket").count()
+    if pending >= settings.max_active_jobs_per_user:
+        raise HTTPException(429, "Finish an existing upload first.")
+    # A signed token does not enforce the caller's declared length. Bound
+    # exposure using the configured bucket ceiling until each token expires,
+    # including spent tickets for deduplicated uploads.
+    outstanding = db.query(StoredObject).filter(
+        StoredObject.user_id == user.id, StoredObject.state.in_(("ticket", "spent"))
+    ).count()
+    if (outstanding + 1) * settings.supabase_max_object_mb > settings.max_storage_mb_per_user:
+        raise HTTPException(429, "Upload reservation budget reached. Wait for expired uploads to clear.")
+    uid = str(uuid.uuid4())
+    key = f"{user.id}/{uid}/incoming/source{suffix}"
+    db.add(StoredObject(key=key, user_id=user.id, video_id=uid, title=payload.filename,
+                        size_bytes=payload.size_bytes, state="ticket", due=int(time.time()) + 7300))
     db.commit()
-    background_tasks.add_task(process_jobs, video.id, slide_job_id, True)
+    # Reserve capacity first, then release the single SQLite writer during I/O.
+    try:
+        signed = storage.bucket().sign(key, upload=True)
+    except storage.StorageError:
+        db.query(StoredObject).filter_by(key=key, state="ticket").delete()
+        db.commit()
+        raise
+    return {"upload_id": uid, "url": signed, "object": key, "bucket": settings.supabase_bucket,
+            "resumable_url": settings.supabase_url.rstrip("/") + "/storage/v1/upload/resumable",
+            "chunk_bytes": 6 * 1024**2}
 
-    return _video_dict(video)
+
+@api.post("/uploads/{upload_id}/complete", response_model=VideoResponse)
+def complete_upload(upload_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    row = db.query(StoredObject).filter_by(user_id=user.id, video_id=upload_id, state="ticket").first()
+    if not row or row.due <= time.time():
+        raise HTTPException(404, "Upload reservation not found.")
+    key, expected, title = row.key, row.size_bytes, row.title
+    db.rollback()  # Return the connection to the pool during the signed object transfer.
+    with tempfile.TemporaryFile() as spool:
+        size = storage.bucket().download(key, spool, expected)
+        if size != expected:
+            raise HTTPException(409, "Upload size differs from reservation.")
+        spool.seek(0)
+        return _store_upload(UploadFile(spool, filename=title, size=size), user, db, reservation=key)
 
 
-@app.post("/api/videos/process-url")
+@api.post("/videos/upload", response_model=VideoResponse, max_body_size=(settings.max_upload_mb + 1) * 1024**2,
+          form_limits={"max_files": 1, "max_fields": 0})
+def upload_video(
+    file: UploadFile = MEDIA_FILE,
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
+):
+    return _store_upload(file, user, db)
+
+
+def _store_upload(file, user, db, *, reservation=None):
+    suffix = Path(file.filename or "video.mp4").suffix.lower()
+    if suffix not in ALLOWED_UPLOADS:
+        raise HTTPException(415, "Unsupported video format.")
+    vid = str(uuid.uuid4())
+    target = UPLOADS_DIR / (vid + suffix)
+    size, digest = save_upload(file, target)
+    admitted = False
+    try:
+        lock_owner(db, user.id)
+        if reservation and not db.execute(update(StoredObject).where(
+            StoredObject.key == reservation, StoredObject.user_id == user.id,
+            StoredObject.state == "ticket", StoredObject.due > int(time.time())
+        ).values(state="spent")).rowcount:
+            raise HTTPException(409, "Upload already completed or expired.")
+        previous = db.query(Video).filter_by(user_id=user.id, content_sha256=digest).first()
+        if previous:
+            prior_path = storage.asset_path(UPLOADS_DIR, previous.media_filename)
+            if not prior_path.is_file():
+                target.replace(prior_path)
+            result = _video_dict(previous)
+            db.commit()
+            return result
+        check_capacity(db, user.id, size)
+        video = Video(id=vid, user_id=user.id, title=Path(file.filename or "Uploaded video").stem[:500],
+                      source_type="upload", media_filename=target.name, size_bytes=size, content_sha256=digest,
+                      status="queued", rag_status="pending")
+        try:
+            result = _admit_video(db, video)
+        except SQLAlchemyError:
+            # A lost COMMIT acknowledgement does not imply rollback. Check
+            # from a fresh transaction before removing the only original.
+            admitted = True
+            db.close()
+            with Session(bind=db.get_bind()) as check:
+                admitted = check.query(Video.id).filter_by(id=vid, media_filename=target.name).first() is not None
+            raise
+        admitted = True
+        return result
+    finally:
+        if not admitted:
+            target.unlink(missing_ok=True)
+
+
+def _source(raw: str):
+    url = raw.strip()
+    try:
+        provider = get_provider(url)
+        if provider.name == "youtube":
+            youtube_id = extract_youtube_id(url)
+            return {"source_type": "youtube", "source_url": f"https://www.youtube.com/watch?v={youtube_id}",
+                        "title": f"YouTube video {youtube_id}",
+                        "thumbnail_url": f"https://img.youtube.com/vi/{youtube_id}/hqdefault.jpg"}
+        if provider.name == "direct":
+            provider.get_metadata(url)  # local DNS policy; no media fetch
+        return {"source_type": provider.name, "source_url": url, "title": "Public lecture"}
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid, restricted or unsupported public video URL.") from exc
+
+
+@api.post("/videos/process-url", response_model=VideoResponse)
 def process_url(
     payload: UrlRequest,
-    background_tasks: BackgroundTasks,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
-    try:
-        provider = get_provider(payload.url)
-        youtube_id = extract_youtube_id(payload.url) if provider.name == "youtube" else None
-        if provider.name == "direct":
-            provider.get_metadata(payload.url)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    video = Video(
-        id=str(uuid.uuid4()),
-        user_id=user.id,
-        title=f"YouTube video {youtube_id}" if youtube_id else "Public lecture",
-        source_type=provider.name,
-        source_url=f"https://www.youtube.com/watch?v={youtube_id}" if youtube_id else payload.url.strip(),
-        thumbnail_url=f"https://img.youtube.com/vi/{youtube_id}/hqdefault.jpg" if youtube_id else None,
-        status="queued",
-        rag_status="pending",
-    )
-    db.add(video)
-    db.commit()
-
-    if not settings.slides_enabled:
-        background_tasks.add_task(process_jobs, video.id, None, True)
-        return _video_dict(video)
-    # Auto-trigger slide extraction alongside transcript fetch
-    slide_job_id = str(uuid.uuid4())
-    slide_job = SlideExtractionJob(
-        id=slide_job_id,
-        video_id=video.id,
-        user_id=user.id,
-        status="pending",
-        progress=0.0,
-        current_stage="queued",
-        settings_json={},
-    )
-    db.add(slide_job)
-    db.commit()
-    background_tasks.add_task(process_jobs, video.id, slide_job_id, True)
-
-    return _video_dict(video)
+    source = _source(payload.url)
+    lock_owner(db, user.id)
+    previous = db.query(Video).filter_by(user_id=user.id, source_url=source["source_url"]).filter(
+        Video.status.in_(("queued", "processing"))).first()
+    if previous:
+        return _video_dict(previous)
+    return _admit_video(db, Video(id=str(uuid.uuid4()), user_id=user.id, **source,
+                                  status="queued", rag_status="pending"))
 
 
-@app.get("/api/videos")
-def list_videos(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    videos = db.query(Video).filter(Video.user_id == user.id).order_by(Video.created_at.desc()).all()
+@api.get("/videos", response_model=list[VideoResponse])
+def list_videos(user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    videos = db.query(Video).options(defer(Video.original_segments)).filter(
+        Video.user_id == user.id).order_by(Video.created_at.desc()).all()
     return [_video_dict(video) for video in videos]
 
 
-@app.get("/api/videos/{video_id}")
-def get_video(video_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@api.get("/videos/{video_id}", response_model=VideoResponse)
+def get_video(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
     return _video_dict(_get_video(db, video_id, user))
 
 
-@app.get("/api/videos/{video_id}/status")
-def video_status(video_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@api.get("/videos/{video_id}/status", response_model=VideoResponse)
+def video_status(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
     video = _get_video(db, video_id, user)
     return _video_dict(video)
 
 
-@app.get("/api/videos/{video_id}/transcript")
-def get_transcript(video_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@api.get("/videos/{video_id}/transcript")
+def get_transcript(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
     video = _get_video(db, video_id, user)
-    segments = transcript_segments(db, video.id)
+    segments = transcript_segments(db, video.id, include_quality=True)
     return {
         "video_id": video.id,
         "language": video.language,
         "segments": segments,
+        "revision": generation.signature(segments),
         "text": "\n".join(segment["text"] for segment in segments),
         "word_count": sum(len(segment["text"].split()) for segment in segments),
     }
 
 
-@app.put("/api/videos/{video_id}/transcript")
+@api.get("/videos/{video_id}/transcript/original")
+def original_transcript(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    video = _get_video(db, video_id, user)
+    return {"video_id": video.id, "segments": video.original_segments or transcript_segments(db, video.id)}
+
+
+@api.put("/videos/{video_id}/transcript")
+@learning.offload
 def update_transcript(
-    video_id: str, payload: TranscriptUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    video_id: str, payload: TranscriptUpdate, user: User = SIGNED_IN_USER, db: Session = DB_SESSION
 ):
     video = _get_video(db, video_id, user)
     if video.status in {"queued", "processing"}:
         raise HTTPException(409, "Wait for transcription to finish.")
-    existing = transcript_segments(db, video.id)
+    existing = transcript_segments(db, video.id, include_quality=True)
+    if payload.revision and payload.revision != generation.signature(existing):
+        raise HTTPException(409, "Transcript changed in another session. Copy your edits and reload before saving.")
     if existing and (
         len(payload.segments) != len(existing)
         or any(
@@ -682,7 +969,14 @@ def update_transcript(
         for a, b in zip(payload.segments, existing)
     )
     if changed:
-        _save_segments(db, video, payload.segments, video.language)
+        if video.original_segments is None and existing:
+            video.original_segments = existing
+        # Confidence and token timings are recognizer output, never client-controlled.
+        edits = [{k: segment.get(k) for k in ("text", "start", "end", "speaker")} for segment in payload.segments]
+        for edit, previous in zip(edits, existing):
+            if edit["text"].strip() == previous["text"]:
+                edit.update(confidence=previous["confidence"], words=previous["words"])
+        _save_segments(db, video, edits, video.language)
     else:
         try:
             index_video(db, video, existing)
@@ -691,12 +985,13 @@ def update_transcript(
         except Exception as exc:
             db.rollback()
             raise HTTPException(503, "The embedding model is unavailable. The existing index was kept.") from exc
-    return {"message": "Transcript updated and RAG index refreshed.", "rag_status": video.rag_status}
+    return {"message": "Transcript saved.", "rag_status": video.rag_status}
 
 
-@app.post("/api/videos/{video_id}/translate")
+@api.post("/videos/{video_id}/translate")
+@learning.offload
 def translate_video(
-    video_id: str, payload: TranslateRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    video_id: str, payload: TranslateRequest, user: User = SIGNED_IN_USER, db: Session = DB_SESSION
 ):
     video = _get_video(db, video_id, user)
     segments = _require_transcript(db, video)
@@ -743,15 +1038,15 @@ def translate_video(
     if existing:
         existing.segments = translated
         existing.stale = False
-        existing.created_at = datetime.now(timezone.utc)
+        existing.created_at = datetime.now(UTC)
     else:
         db.add(Translation(video_id=video.id, language=language, segments=translated))
     db.commit()
     return {"done": True, "language": language, "language_name": language_name, "segments": translated}
 
 
-@app.get("/api/videos/{video_id}/translations")
-def list_translations(video_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@api.get("/videos/{video_id}/translations")
+def list_translations(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
     _get_video(db, video_id, user)
     return [
         {"language": item.language, "stale": item.stale, "created_at": item.created_at.isoformat()}
@@ -759,9 +1054,9 @@ def list_translations(video_id: str, user: User = Depends(get_current_user), db:
     ]
 
 
-@app.get("/api/videos/{video_id}/translations/{language}")
+@api.get("/videos/{video_id}/translations/{language}")
 def get_translation(
-    video_id: str, language: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    video_id: str, language: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION
 ):
     _get_video(db, video_id, user)
     translation = (
@@ -775,9 +1070,10 @@ def get_translation(
     return {"language": translation.language, "segments": translation.segments, "stale": translation.stale}
 
 
-@app.post("/api/videos/{video_id}/summarize")
+@api.post("/videos/{video_id}/summarize")
+@learning.offload
 def summarize_video(
-    video_id: str, payload: SummaryRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    video_id: str, payload: SummaryRequest, user: User = SIGNED_IN_USER, db: Session = DB_SESSION
 ):
     video = _get_video(db, video_id, user)
     segments = _require_transcript(db, video)
@@ -820,9 +1116,10 @@ def summarize_video(
     return {"kind": payload.kind, "language": payload.language, "content": content}
 
 
-@app.post("/api/videos/{video_id}/chat")
+@api.post("/videos/{video_id}/chat")
+@learning.offload
 def chat_with_video(
-    video_id: str, payload: ChatRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    video_id: str, payload: ChatRequest, user: User = SIGNED_IN_USER, db: Session = DB_SESSION
 ):
     video = _get_video(db, video_id, user)
     history = (
@@ -833,7 +1130,7 @@ def chat_with_video(
         .all()
     )
     query = followup_query(payload.question, history)
-    sources = retrieve(db, video.id, query, payload.top_k)
+    sources = retrieve(db, video.id, query, payload.top_k, chapter_number=payload.chapter)
     absent = "I couldn't find that in the available transcript or board text."
     if payload.language.casefold() == "hinglish":
         absent = "Mujhe is topic ki information transcript ya board text mein nahi mili."
@@ -855,13 +1152,13 @@ def chat_with_video(
         if provider() == "local":
             history_text = [{"role": m["role"], "content": m["content"][:250]} for m in history_text[-4:]]
             context = [
-                dict(
-                    number=i,
-                    text=s["text"][: max(300, 4000 // len(sources))],
-                    source=s["source"],
-                    start=s["start"],
-                    nearby=" ".join(x["text"] for x in s.get("context", []))[:100],
-                )
+                {
+                    "number": i,
+                    "text": s["text"][: max(300, 4000 // len(sources))],
+                    "source": s["source"],
+                    "start": s["start"],
+                    "nearby": " ".join(x["text"] for x in s.get("context", []))[:100],
+                }
                 for i, s in enumerate(sources, 1)
             ]
         answer = generate(
@@ -871,7 +1168,7 @@ def chat_with_video(
             "only NOT_FOUND. End the answer with a supported [Source N] reference. "
             f"Always respond in {output_language(payload.language)}.",
             json.dumps(
-                dict(language=payload.language, history=history_text, evidence=context, question=payload.question),
+                {"language": payload.language, "history": history_text, "evidence": context, "question": payload.question},
                 ensure_ascii=False,
             ),
             temperature=0.1,
@@ -887,8 +1184,8 @@ def chat_with_video(
     return {"answer": answer, "sources": sources}
 
 
-@app.get("/api/videos/{video_id}/chat-history")
-def chat_history(video_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@api.get("/videos/{video_id}/chat-history")
+def chat_history(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
     _get_video(db, video_id, user)
     messages = (
         db.query(ChatMessage)
@@ -904,9 +1201,10 @@ def chat_history(video_id: str, user: User = Depends(get_current_user), db: Sess
     ]
 
 
-@app.post("/api/videos/{video_id}/study")
+@api.post("/videos/{video_id}/study")
+@learning.offload
 def generate_study_material(
-    video_id: str, payload: StudyRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    video_id: str, payload: StudyRequest, user: User = SIGNED_IN_USER, db: Session = DB_SESSION
 ):
     video = _get_video(db, video_id, user)
     _require_llm()
@@ -927,7 +1225,7 @@ def generate_study_material(
             overview=payload.kind != "formulas",
         )
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"RAG retrieval is unavailable: {exc}") from exc
+        raise HTTPException(status_code=503, detail="RAG retrieval is unavailable.") from exc
     if not sources:
         raise HTTPException(status_code=409, detail="No matching speech or board text was found.")
     limit = 5000 // len(sources) if provider() == "local" else None
@@ -987,12 +1285,13 @@ def generate_study_material(
     return {"kind": payload.kind, "language": payload.language, "content": content, "sources": sources}
 
 
-@app.post("/api/videos/{video_id}/chapters")
+@api.post("/videos/{video_id}/chapters")
+@learning.offload
 def generate_chapters(
     video_id: str,
     language: str = Query(default="original", pattern="^[a-zA-Z-]{2,20}$"),
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
     video = _get_video(db, video_id, user)
     segments = _require_transcript(db, video)
@@ -1044,35 +1343,36 @@ def generate_chapters(
         return {"chapters": saved}
     except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=502, detail=f"Could not create valid chapters: {exc}") from exc
+        raise HTTPException(status_code=502, detail="Could not create valid chapters.") from exc
 
 
-@app.get("/api/videos/{video_id}/chapters")
-def list_chapters(video_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@api.get("/videos/{video_id}/chapters")
+def list_chapters(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
     _get_video(db, video_id, user)
     chapters = db.query(Chapter).filter(Chapter.video_id == video_id).order_by(Chapter.start).all()
     return [{"title": c.title, "summary": c.summary, "start": c.start, "end": c.end} for c in chapters]
 
 
-@app.post("/api/videos/{video_id}/search")
+@api.post("/videos/{video_id}/search")
+@learning.offload
 def search_transcript(
-    video_id: str, payload: SearchRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    video_id: str, payload: SearchRequest, user: User = SIGNED_IN_USER, db: Session = DB_SESSION
 ):
     video = _get_video(db, video_id, user)
     try:
-        results = retrieve(db, video.id, payload.query, payload.top_k)
+        results = retrieve(db, video.id, payload.query, payload.top_k, chapter_number=payload.chapter)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Semantic search is unavailable: {exc}") from exc
+        raise HTTPException(status_code=503, detail="Semantic search is unavailable.") from exc
     return {"results": results}
 
 
-@app.get("/api/videos/{video_id}/subtitles/{language}")
+@api.get("/videos/{video_id}/subtitles/{language}")
 def download_subtitles(
     video_id: str,
     language: str,
     fmt: str = Query(default="srt", pattern="^(srt|vtt)$"),
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
     video = _get_video(db, video_id, user)
     segments = _get_language_segments(db, video, language)
@@ -1086,31 +1386,83 @@ def download_subtitles(
     )
 
 
-@app.post("/api/videos/{video_id}/notes")
+def _versioned_notes(content):
+    if content.get("done") is False:
+        return content
+    return {**content, "revision": generation.signature(content)}
+
+
+@api.post("/videos/{video_id}/notes")
+@learning.offload
 def create_notes(
-    video_id: str, payload: NotesRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    video_id: str, payload: NotesRequest, user: User = SIGNED_IN_USER, db: Session = DB_SESSION
 ):
-    return get_notes(db, _get_video(db, video_id, user), create=True, **payload.model_dump())
+    content = get_notes(db, _get_video(db, video_id, user), create=True, **payload.model_dump())
+    return _versioned_notes(content)
 
 
-@app.get("/api/videos/{video_id}/notes")
+@api.get("/videos/{video_id}/notes")
 def preview_notes(
     video_id: str,
     language: str = "original",
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
-    return get_notes(db, _get_video(db, video_id, user), language)
+    return _versioned_notes(get_notes(db, _get_video(db, video_id, user), language))
 
 
-@app.patch("/api/videos/{video_id}/slides/{slide_id}")
+@api.patch("/videos/{video_id}/notes")
+@learning.offload
+def edit_notes(
+    video_id: str, payload: SectionEdit, user: User = SIGNED_IN_USER, db: Session = DB_SESSION
+):
+    video = _get_video(db, video_id, user)
+    title, explanation = payload.title.strip(), payload.explanation.strip()
+    if not title or not explanation:
+        raise HTTPException(422, "Provide both a heading and an explanation.")
+    content = get_notes(db, video, payload.language)
+    if payload.revision != generation.signature(content):
+        raise HTTPException(409, "These notes changed. Copy your edits and reopen the notes before saving.")
+    sections = list(content["sections"])
+    if payload.section >= len(sections):
+        raise HTTPException(404, "Section not found.")
+    # Only the authored fields are editable. Keep evidence, timestamps and
+    # filenames from the server. The generated revision guide remains separate.
+    current = sections[payload.section]
+    sections[payload.section] = {**current, "title": title, "explanation": explanation, "mode": "edited"}
+    saved = {**content, "sections": sections}
+    row = db.get(LectureNote, (video.id, payload.language))
+    row.content = saved
+    db.add(NoteEdit(video_id=video.id, language=payload.language, start=current["start"],
+                    title=title, explanation=explanation))
+    db.commit()
+    return _versioned_notes(saved)
+
+
+@api.get("/videos/{video_id}/notes/quick.pdf")
+@learning.offload
+def download_quick_notes(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    video = _get_video(db, video_id, user)
+    return Response(
+        quick_notes_pdf(db, video),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="quick-notes.pdf"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@api.patch("/videos/{video_id}/slides/{slide_id}")
 def select_board(
     video_id: str,
     slide_id: int,
     payload: BoardSelection,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
+    _lock_video_work(db, video_id, user)
+    _require_idle_gallery(db, video_id)
     slide = db.query(Slide).filter_by(id=slide_id, video_id=video_id, user_id=user.id).first()
     if not slide:
         raise HTTPException(404, "Board not found.")
@@ -1121,14 +1473,15 @@ def select_board(
     return {"id": slide_id, "included": payload.included}
 
 
-@app.get("/api/videos/{video_id}/export")
+@api.get("/videos/{video_id}/export")
+@learning.offload
 def export_video(
     video_id: str,
     kind: str = Query(default="transcript", pattern="^(transcript|summary|study|chat|notes)$"),
     fmt: str = Query(default="txt", pattern="^(txt|md|pdf|docx)$"),
     language: str = Query(default="original"),
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
     video = _get_video(db, video_id, user)
     if kind == "notes":
@@ -1199,13 +1552,13 @@ def export_video(
     else:
         output = BytesIO(text_pdf(video.title, text_content))
         media = "application/pdf"
-    return StreamingResponse(
-        output, media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+    return Response(
+        output.getvalue(), media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'}
     )
 
 
-@app.post("/api/videos/{video_id}/media-ticket")
-def media_ticket(video_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@api.post("/videos/{video_id}/media-ticket")
+def media_ticket(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
     import jwt
 
     _get_video(db, video_id, user)
@@ -1216,233 +1569,176 @@ def media_ticket(video_id: str, user: User = Depends(get_current_user), db: Sess
     return {"token": token, "expires": expires}
 
 
-@app.get("/api/videos/{video_id}/media")
-def stream_media(video_id: str, token: str = Query(...), db: Session = Depends(get_db)):
+@api.get("/videos/{video_id}/media")
+def stream_media(video_id: str, token: str = Query(...), db: Session = DB_SESSION):
     user_id = _resolve_auth_user_id(token, video_id)
-    video = db.query(Video).filter(Video.id == video_id, Video.user_id == user_id).first()
+    video = db.query(Video).options(defer(Video.original_segments)).filter(
+        Video.id == video_id, Video.user_id == user_id).first()
     if not video or not video.media_filename:
         raise HTTPException(status_code=404, detail="Uploaded media not found")
-    path = UPLOADS_DIR / video.media_filename
+    path = storage.asset_path(UPLOADS_DIR, video.media_filename)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Media file is missing")
     return FileResponse(path, filename=video.media_filename, content_disposition_type="inline")
 
 
-@app.delete("/api/videos/{video_id}")
-def delete_video(video_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+@api.post("/videos/{video_id}/media-link")
+def private_link(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
     video = _get_video(db, video_id, user)
-    filename = video.media_filename
+    if not video.media_filename:
+        raise HTTPException(404, "No stored source media.")
+    row = db.get(StoredObject, storage.object_key(video, "media", video.media_filename))
+    if not row or row.state != "available":
+        raise HTTPException(409, "No cloud copy available. Use the media ticket for local playback.")
+    return {"url": storage.bucket().sign(row.key), "expires_in": 120}
+
+
+def _lock_video_work(db: Session, video_id: str, user: User) -> Video:
+    lock_owner(db, user.id)
+    video = _get_video(db, video_id, user)
+    # Take the same lock as the worker before inspecting or changing child rows.
+    db.execute(update(ProcessingJob).where(ProcessingJob.video_id == video.id).values(
+        heartbeat_at=ProcessingJob.heartbeat_at))
+    db.refresh(video)
+    return video
+
+
+@api.delete("/videos/{video_id}")
+def delete_video(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    video = _lock_video_work(db, video_id, user)
+    _require_idle_gallery(db, video.id)
     if video.status == "processing" or any(job.status == "processing" for job in video.slide_jobs):
         raise HTTPException(409, "Wait for the active job or cancel board extraction before deleting.")
+    storage.retire(db, video)
+    storage.queue_cleanup(db, video)
     db.delete(video)
     db.commit()
-    if filename:
-        (UPLOADS_DIR / filename).unlink(missing_ok=True)
-    (UPLOADS_DIR / f"{video_id}.audio.mp3").unlink(missing_ok=True)
-    slide_dir = SLIDES_DIR / str(user.id) / str(video_id)
-    if slide_dir.exists():
-        shutil.rmtree(slide_dir, ignore_errors=True)
-    return {"message": "Video and associated data deleted."}
+    storage.clean_local(video_id)
+    return {"message": "Video deleted. File cleanup scheduled."}
 
 
-@app.get("/api/system/capabilities")
+@api.get("/system/capabilities")
 def system_capabilities():
     """Return system capabilities and tool statuses for slide extraction and media processing."""
     return get_system_capabilities()
 
 
-def _resolve_auth_user_id(token: str | None, video_id: str) -> str:
-    """Helper to authenticate user either from JWT Authorization header or query token parameter."""
-    if not token:
-        raise HTTPException(status_code=401, detail="Authentication required.")
+def _resolve_auth_user_id(token: str | None, video_id: str, bearer=None) -> str:
     import jwt
 
+    if not token and not bearer:
+        raise HTTPException(401, "Authentication required.")
     try:
-        # Legacy access tokens lack aud and remain accepted for API compatibility.
-        payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"], options={"verify_aud": False})
-        if "aud" in payload and (payload["aud"] != "media" or payload.get("video") != video_id):
-            raise HTTPException(401, "Invalid media scope.")
-        user_id = payload.get("sub")
-        if not user_id:
-            raise HTTPException(status_code=401, detail="Invalid token payload.")
-        return user_id
+        if bearer:
+            payload = jwt.decode(bearer.credentials, settings.secret_key, algorithms=["HS256"],
+                                 options={"require": ["sub", "exp"]})
+        else:
+            payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"], audience="media",
+                                 options={"require": ["sub", "exp", "aud", "video"], "strict_aud": True})
+            if payload["video"] != video_id:
+                raise HTTPException(401, "Invalid media scope.")
+        return payload["sub"]
     except jwt.PyJWTError as exc:
-        raise HTTPException(status_code=401, detail="Invalid or expired media token.") from exc
+        raise HTTPException(401, "Invalid or expired media token.") from exc
 
 
-@app.post("/api/videos/{video_id}/slides/extract")
+@api.post("/videos/{video_id}/slides/extract")
 def extract_slides_for_video(
     video_id: str,
-    background_tasks: BackgroundTasks,
     payload: SlideExtractSettings | None = None,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
     video = _get_video(db, video_id, user)
 
     if not settings.slides_enabled:
         raise HTTPException(409, "Board extraction is disabled.")
-    # Check if a job is currently active for this video
-    active_job = (
-        db.query(SlideExtractionJob)
-        .filter(
-            SlideExtractionJob.video_id == video.id,
-            SlideExtractionJob.status.in_(["pending", "processing"]),
-        )
-        .first()
-    )
-    if active_job:
-        return {
-            "job_id": active_job.id,
-            "status": active_job.status,
-            "current_stage": active_job.current_stage,
-            "progress": active_job.progress,
-            "message": "Slide extraction is already in progress for this video.",
-        }
+    lock_owner(db, user.id)
+    return _enqueue_boards(db, video, payload)
 
-    job_id = str(uuid.uuid4())
-    settings_dict = payload.model_dump() if payload else {}
-    job = SlideExtractionJob(
-        id=job_id,
-        video_id=video.id,
-        user_id=user.id,
-        status="pending",
-        progress=0.0,
-        current_stage="queued",
-        settings_json=settings_dict,
-    )
-    db.add(job)
+
+def _require_idle_gallery(db: Session, video_id: str) -> None:
+    if db.get(LocalCleanup, video_id):
+        raise HTTPException(409, "Gallery cleanup is pending. Try again shortly.")
+    if db.query(LearningTask.id).filter(
+        LearningTask.video_id == video_id, LearningTask.status.in_(("pending", "running")),
+        LearningTask.expires > int(time.time())
+    ).first():
+        raise HTTPException(409, "Wait for this lecture’s study request to finish.")
+
+
+def _enqueue_boards(db, video, payload):
+    _require_idle_gallery(db, video.id)
+    current = db.query(SlideExtractionJob).filter_by(video_id=video.id).filter(
+        SlideExtractionJob.status.in_(("pending", "processing"))).first()
+    if not current:
+        current = SlideExtractionJob(id=str(uuid.uuid4()), video_id=video.id, user_id=video.user_id,
+                                     status="pending", progress=0, current_stage="queued",
+                                     settings_json=payload.model_dump() if payload else {})
+        db.add(current)
+        enqueue(db, video, slide_id=current.id)
+    result = {"job_id": current.id, "video_id": video.id, "status": current.status, "progress": current.progress,
+                  "current_stage": current.current_stage}
     db.commit()
-
-    background_tasks.add_task(process_jobs, video.id, job_id)
-    return {
-        "job_id": job.id,
-        "video_id": video.id,
-        "status": job.status,
-        "progress": job.progress,
-        "current_stage": job.current_stage,
-    }
+    return result
 
 
-@app.post("/api/videos/slides/extract-url")
+@api.post("/videos/slides/extract-url")
 def extract_slides_from_url(
     payload: SlideUrlExtractRequest,
-    background_tasks: BackgroundTasks,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
     if not settings.slides_enabled:
         raise HTTPException(409, "Board extraction is disabled.")
-    url = payload.url.strip()
-    try:
-        provider = get_provider(url)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    # Attempt to retrieve available metadata without downloading
-    try:
-        meta = provider.get_metadata(url)
-        title = meta.title
-        duration = meta.duration
-        thumbnail_url = meta.thumbnail_url
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="Public video metadata unavailable.") from exc
-
-    # Check if video already exists for this user and URL
-    video = db.query(Video).filter(Video.user_id == user.id, Video.source_url == url).first()
+    source = _source(payload.url)
+    lock_owner(db, user.id)
+    video = db.query(Video).filter_by(user_id=user.id, source_url=source["source_url"]).first()
     if not video:
-        video_id = str(uuid.uuid4())
-        video = Video(
-            id=video_id,
-            user_id=user.id,
-            title=title[:500],
-            source_type=provider.name,
-            source_url=url,
-            thumbnail_url=thumbnail_url,
-            duration=duration,
-            status="ready",
-            rag_status="pending",
-        )
+        video = Video(id=str(uuid.uuid4()), user_id=user.id, status="ready", rag_status="pending", **source)
         db.add(video)
-        db.commit()
-
-    # Check if a slide extraction job is already running
-    active_job = (
-        db.query(SlideExtractionJob)
-        .filter(
-            SlideExtractionJob.video_id == video.id,
-            SlideExtractionJob.status.in_(["pending", "processing"]),
-        )
-        .first()
-    )
-    if active_job:
-        return {
-            "video": _video_dict(video),
-            "job_id": active_job.id,
-            "status": active_job.status,
-            "progress": active_job.progress,
-            "current_stage": active_job.current_stage,
-            "message": "Slide extraction already running for this video.",
-        }
-
-    job_id = str(uuid.uuid4())
-    settings_dict = payload.settings.model_dump() if payload.settings else {}
-    job = SlideExtractionJob(
-        id=job_id,
-        video_id=video.id,
-        user_id=user.id,
-        status="pending",
-        progress=0.0,
-        current_stage="queued",
-        settings_json=settings_dict,
-    )
-    db.add(job)
-    db.commit()
-
-    background_tasks.add_task(process_jobs, video.id, job_id)
-    return {
-        "video": _video_dict(video),
-        "job_id": job.id,
-        "status": job.status,
-        "progress": job.progress,
-        "current_stage": job.current_stage,
-    }
+        db.flush()
+    return {"video": _video_dict(video), **_enqueue_boards(db, video, payload.settings)}
 
 
-@app.post("/api/videos/{video_id}/slides/cancel")
-def cancel_slides(video_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    video = _get_video(db, video_id, user)
+@api.post("/videos/{video_id}/slides/cancel")
+def cancel_slides(video_id: str, user: User = SIGNED_IN_USER, db: Session = DB_SESSION):
+    video = _lock_video_work(db, video_id, user)
     changed = (
         db.query(SlideExtractionJob)
         .filter_by(video_id=video.id)
         .filter(SlideExtractionJob.status.in_(["pending", "processing"]))
-        .update({"status": "cancelled", "current_stage": "cancelled", "completed_at": datetime.now(timezone.utc)})
+        .update({"status": "cancelled", "current_stage": "cancelled", "completed_at": datetime.now(UTC)})
     )
+    if changed:
+        db.execute(update(ProcessingJob).where(ProcessingJob.video_id == video.id,
+                   ProcessingJob.speech.is_(False), ProcessingJob.status.in_(ACTIVE)).values(
+                       status="canceled", lease_token=None, lease_until=None))
     db.commit()
     return {"cancelled": changed}
 
 
-@app.post("/api/videos/{video_id}/retry")
+@api.post("/videos/{video_id}/retry", response_model=VideoResponse)
 def retry_speech(
     video_id: str,
-    background_tasks: BackgroundTasks,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
     video = _get_video(db, video_id, user)
     if video.status in {"queued", "processing"} or video.segments:
         raise HTTPException(409, "Only failed or empty transcripts can be retried.")
+    lock_owner(db, user.id)
+    enqueue(db, video, speech=True)
     video.status, video.progress, video.error_message = "queued", 0, None
     db.commit()
-    background_tasks.add_task(process_jobs, video.id, None, True)
     return _video_dict(video)
 
 
-@app.get("/api/videos/{video_id}/slides/status")
+@api.get("/videos/{video_id}/slides/status")
 def get_slide_job_status(
     video_id: str,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
     video = _get_video(db, video_id, user)
     job = (
@@ -1479,14 +1775,15 @@ def get_slide_job_status(
     }
 
 
-@app.get("/api/videos/{video_id}/slides")
+@api.get("/videos/{video_id}/slides")
 def list_video_slides(
     video_id: str,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
     video = _get_video(db, video_id, user)
     slides = db.query(Slide).filter(Slide.video_id == video.id).order_by(Slide.slide_index.asc()).all()
+    slide_dir = get_video_slides_dir(user.id, video.id)
     job = (
         db.query(SlideExtractionJob)
         .filter(
@@ -1507,6 +1804,7 @@ def list_video_slides(
                 "timestamp_seconds": s.timestamp_seconds,
                 "timestamp_formatted": s.timestamp_formatted,
                 "included": s.included,
+                "available": storage.asset_path(slide_dir, s.image_filename).is_file(),
                 "ocr_text": s.ocr_text or "",
                 "section_start": s.section_start,
                 "width": s.width,
@@ -1518,16 +1816,16 @@ def list_video_slides(
     }
 
 
-@app.get("/api/videos/{video_id}/slides/{slide_id}/image")
+@api.get("/videos/{video_id}/slides/{slide_id}/image")
 def get_slide_image(
     video_id: str,
     slide_id: int,
     token: str | None = Query(None),
-    bearer: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
-    db: Session = Depends(get_db),
+    bearer: HTTPAuthorizationCredentials | None = OPTIONAL_BEARER,
+    db: Session = DB_SESSION,
 ):
     # Support token in query parameter for browser <img> tags
-    user_id = _resolve_auth_user_id(bearer.credentials if bearer else token, video_id)
+    user_id = _resolve_auth_user_id(token, video_id, bearer)
     slide = (
         db.query(Slide)
         .filter(
@@ -1541,22 +1839,22 @@ def get_slide_image(
         raise HTTPException(status_code=404, detail="Slide not found.")
 
     slide_dir = get_video_slides_dir(user_id, video_id)
-    img_path = slide_dir / slide.image_filename
+    img_path = storage.asset_path(slide_dir, slide.image_filename)
     if not img_path.is_file():
         raise HTTPException(status_code=404, detail="Slide image file is missing.")
 
     return FileResponse(img_path, media_type="image/jpeg", filename=Path(slide.image_filename).name)
 
 
-@app.get("/api/videos/{video_id}/slides/{slide_id}/thumbnail")
+@api.get("/videos/{video_id}/slides/{slide_id}/thumbnail")
 def get_slide_thumbnail(
     video_id: str,
     slide_id: int,
     token: str | None = Query(None),
-    bearer: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
-    db: Session = Depends(get_db),
+    bearer: HTTPAuthorizationCredentials | None = OPTIONAL_BEARER,
+    db: Session = DB_SESSION,
 ):
-    user_id = _resolve_auth_user_id(bearer.credentials if bearer else token, video_id)
+    user_id = _resolve_auth_user_id(token, video_id, bearer)
     slide = (
         db.query(Slide)
         .filter(
@@ -1571,28 +1869,38 @@ def get_slide_thumbnail(
 
     slide_dir = get_video_slides_dir(user_id, video_id)
     thumb_name = slide.thumbnail_filename or slide.image_filename
-    thumb_path = slide_dir / thumb_name
+    thumb_path = storage.asset_path(slide_dir, thumb_name)
     if not thumb_path.is_file():
-        thumb_path = slide_dir / slide.image_filename
+        thumb_path = storage.asset_path(slide_dir, slide.image_filename)
     if not thumb_path.is_file():
         raise HTTPException(status_code=404, detail="Slide thumbnail file is missing.")
 
     return FileResponse(thumb_path, media_type="image/jpeg", filename=Path(thumb_name).name)
 
 
-@app.get("/api/videos/{video_id}/slides/export.pdf")
-def export_slides_pdf(
+def _export_owner(
     video_id: str,
     token: str | None = Query(None),
-    bearer: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
-    db: Session = Depends(get_db),
+    bearer: HTTPAuthorizationCredentials | None = OPTIONAL_BEARER,
+    db: Session = DB_SESSION,
 ):
-    user_id = _resolve_auth_user_id(bearer.credentials if bearer else token, video_id)
-    video = db.query(Video).filter(Video.id == video_id, Video.user_id == user_id).first()
-    if not video:
-        raise HTTPException(status_code=404, detail="Video not found.")
+    # Resolve either credential at admission. Never persist one in task arguments.
+    owner = db.get(User, _resolve_auth_user_id(token, video_id, bearer))
+    if not owner:
+        raise HTTPException(401, "Invalid account.")
+    return owner
 
-    slide_dir = get_video_slides_dir(user_id, video_id)
+
+EXPORT_OWNER = Depends(_export_owner)
+
+
+@api.get("/videos/{video_id}/slides/export.pdf")
+@learning.offload
+def export_slides_pdf(
+    video_id: str, user: User = EXPORT_OWNER, db: Session = DB_SESSION
+):
+    video = _get_video(db, video_id, user)
+    slide_dir = get_video_slides_dir(user.id, video_id)
     boards = selected_boards(db, video)
     if not boards:
         raise HTTPException(409, "Include at least one board to export.")
@@ -1605,57 +1913,62 @@ def export_slides_pdf(
     )
 
 
-@app.get("/api/videos/{video_id}/slides/export.zip")
+@api.get("/videos/{video_id}/slides/export.zip")
+@learning.offload
 def export_slides_zip(
-    video_id: str,
-    token: str | None = Query(None),
-    bearer: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
-    db: Session = Depends(get_db),
+    video_id: str, user: User = EXPORT_OWNER, db: Session = DB_SESSION
 ):
-    user_id = _resolve_auth_user_id(bearer.credentials if bearer else token, video_id)
-    video = db.query(Video).filter(Video.id == video_id, Video.user_id == user_id).first()
-    if not video:
-        raise HTTPException(status_code=404, detail="Video not found.")
-
-    slide_dir = get_video_slides_dir(user_id, video_id)
+    video = _get_video(db, video_id, user)
+    slide_dir = get_video_slides_dir(user.id, video_id)
     completed = (
         db.query(SlideExtractionJob)
         .filter_by(video_id=video.id, status="completed")
         .order_by(SlideExtractionJob.created_at.desc())
         .first()
     )
-    zip_path = slide_dir / (completed.zip_filename if completed and completed.zip_filename else "slides.zip")
+    zip_path = storage.asset_path(slide_dir, completed.zip_filename if completed and completed.zip_filename else "slides.zip")
 
     if not zip_path.is_file():
-        slides = db.query(Slide).filter(Slide.video_id == video.id).order_by(Slide.slide_index.asc()).all()
+        slides = db.query(Slide).filter_by(video_id=video.id, user_id=user.id).order_by(Slide.slide_index).all()
         if not slides:
             raise HTTPException(status_code=404, detail="No extracted slides to export.")
+        for slide in slides:
+            storage.asset_path(slide_dir, slide.image_filename)
         slides_info = [
             {"image_filename": s.image_filename, "timestamp_formatted": s.timestamp_formatted} for s in slides
         ]
-        generate_slide_zip(slides_info, str(slide_dir), str(zip_path), video_title=video.title)
+        temporary = zip_path.with_name(f"building-{uuid.uuid4().hex}.zip")
+        try:
+            generate_slide_zip(slides_info, str(slide_dir), str(temporary), video_title=video.title)
+            temporary.replace(zip_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     safe_title = "".join(c for c in video.title if c.isalnum() or c in " ._-")[:40].strip() or "slides"
     filename = f"{safe_title}-slides.zip"
     return FileResponse(zip_path, media_type="application/zip", filename=filename)
 
 
-@app.delete("/api/videos/{video_id}/slides")
+@api.delete("/videos/{video_id}/slides")
 def delete_video_slides(
     video_id: str,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    user: User = SIGNED_IN_USER,
+    db: Session = DB_SESSION,
 ):
-    video = _get_video(db, video_id, user)
-    if any(j.status == "processing" for j in video.slide_jobs):
+    video = _lock_video_work(db, video_id, user)
+    if any(j.status in {"pending", "processing"} for j in video.slide_jobs):
         raise HTTPException(409, "Cancel extraction before clearing this gallery.")
+    _require_idle_gallery(db, video.id)
+    storage.retire(db, video, boards_only=True)
+    storage.queue_cleanup(db, video, gallery_only=True)
     db.query(LectureNote).filter_by(video_id=video.id).delete()
     db.query(Slide).filter(Slide.video_id == video.id).delete()
     db.query(SlideExtractionJob).filter(SlideExtractionJob.video_id == video.id).delete()
     db.commit()
 
-    slide_dir = get_video_slides_dir(str(user.id), str(video.id))
-    if slide_dir.exists():
-        shutil.rmtree(slide_dir, ignore_errors=True)
+    storage.clean_local(video_id)
+    return {"message": "Gallery cleared. File cleanup scheduled."}
 
-    return {"message": "Extracted slides and export files deleted."}
+
+app.include_router(api, prefix="/api/v1")
+app.include_router(api, prefix="/api", include_in_schema=False)

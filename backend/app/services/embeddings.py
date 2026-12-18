@@ -1,15 +1,25 @@
+from collections.abc import Sequence
 from functools import lru_cache
-from typing import Sequence
+from threading import Lock
+
 from app.core.config import settings
+
+_model_lock = Lock()
 
 
 @lru_cache(maxsize=1)
-def get_model():
+def _load_model(name: str):
     try:
         from sentence_transformers import SentenceTransformer
     except ImportError as exc:
         raise RuntimeError("sentence-transformers is not installed. Install backend requirements.") from exc
-    return SentenceTransformer(settings.embedding_model)
+    return SentenceTransformer(name)
+
+
+def get_model():
+    # Concurrent cold jobs must not construct multiple copies of the same model.
+    with _model_lock:
+        return _load_model(settings.embedding_model)
 
 
 def embed_texts(texts: Sequence[str]) -> list[list[float]]:

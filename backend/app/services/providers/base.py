@@ -1,21 +1,43 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any
+
+from app.core.config import settings
+
+
+def extractors_enabled() -> bool:
+    """yt-dlp controls secondary connections, including redirects and CDN requests."""
+    return settings.environment.lower() != "production" or settings.isolated_extractor_egress
+
+
+def require_extractor_egress() -> None:
+    if not extractors_enabled():
+        raise ValueError("Platform downloads require an isolated worker. Upload the video directly instead.")
+
+
+class ExtractorLogger:
+    """Do not forward extractor logs: they can contain raw URLs, tokens and video details."""
+
+    def debug(self, message: str) -> None:
+        pass
+
+    warning = error = debug
 
 
 @dataclass
 class VideoMetadata:
     title: str
-    duration: Optional[float] = None
-    thumbnail_url: Optional[str] = None
+    duration: float | None = None
+    thumbnail_url: str | None = None
     source_type: str = "url"
     source_url: str = ""
     extractor: str = "unknown"
-    width: Optional[int] = None
-    height: Optional[int] = None
-    filesize: Optional[int] = None
+    width: int | None = None
+    height: int | None = None
+    filesize: int | None = None
 
 
 class BaseVideoProvider(ABC):
@@ -26,22 +48,19 @@ class BaseVideoProvider(ABC):
     @abstractmethod
     def can_handle(self, url: str) -> bool:
         """Check if this provider can handle the given URL."""
-        pass
 
     @abstractmethod
     def get_metadata(self, url: str) -> VideoMetadata:
         """Extract metadata without necessarily downloading full video."""
-        pass
 
     @abstractmethod
     def download(
         self,
         url: str,
         output_path: str,
-        progress_callback: Optional[Callable[[float, str], None]] = None,
+        progress_callback: Callable[[float, str], None] | None = None,
     ) -> VideoMetadata:
         """Download video to target output_path."""
-        pass
 
     def check_prerequisites(self) -> dict[str, Any]:
         """Check runtime dependencies for this provider."""

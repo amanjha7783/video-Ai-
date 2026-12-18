@@ -1,9 +1,10 @@
 """Keep test databases and generated media outside the developer's workspace."""
 
 import os
-import pytest
 import tempfile
 from pathlib import Path
+
+import pytest
 
 _root = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 root = Path(_root.name)
@@ -15,19 +16,29 @@ os.environ.update(
     LLM_API_KEY="",
     LLM_BASE_URL="",
     LLM_LOCAL_MODEL="",
+    LLM_CPU_FALLBACK="false",
     OCR_BACKEND="off",
     HF_HUB_OFFLINE="1",
+    ENVIRONMENT="test",
+    CORS_ORIGINS="http://localhost:5173",
+    SECRET_KEY=os.urandom(32).hex(),
+    WORKER_MODE="manual",
+    STORAGE_BACKEND="local",
+    RATE_LIMIT_PER_MINUTE="10000",
+    DIARIZATION_MODEL="",
 )
 
 
 @pytest.fixture
 def lecture():
     import uuid
+
     from fastapi.testclient import TestClient
     from PIL import Image
+
     from app.database import SessionLocal
     from app.main import app
-    from app.models import User, Video, Slide, TranscriptSegment
+    from app.models import Slide, TranscriptSegment, User, Video
     from app.security import create_access_token
     from app.services.slide_pipeline import get_video_slides_dir
 

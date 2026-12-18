@@ -1,5 +1,6 @@
 import socket
 import uuid
+
 import pytest
 from sqlalchemy import create_engine
 
@@ -92,6 +93,7 @@ def test_provider_limit_covers_separate_streams():
 
 def test_direct_download_fixture(lecture, monkeypatch):
     from test_api_slides import create_mini_video
+
     from app.services.providers.base import VideoMetadata
 
     client, _ = lecture
@@ -103,6 +105,10 @@ def test_direct_download_fixture(lecture, monkeypatch):
 
     monkeypatch.setattr(DirectUrlProvider, "download", download)
     response = client.post("/api/videos/process-url", json={"url": "https://example.org/video.mp4"})
+    from app.jobs import run_next
+
+    assert response.json()["status"] == "queued"
+    assert run_next()
     base = "/api/videos/" + response.json()["id"]
     assert client.get(base).json()["title"] == "Direct test"
     ticket = client.post(base + "/media-ticket").json()["token"]
@@ -117,7 +123,7 @@ def test_resume_interrupted_jobs(lecture, monkeypatch):
     from app import main
     from app.models import Video
 
-    client, base = lecture
+    _client, base = lecture
     vid, jid = base.split("/")[-1], str(uuid.uuid4())
     calls = []
     with SessionLocal() as db:
@@ -127,6 +133,9 @@ def test_resume_interrupted_jobs(lecture, monkeypatch):
         db.commit()
     monkeypatch.setattr(main, "process_jobs", lambda *args, **kwargs: calls.append(args))
     main.resume_jobs()
+    assert not calls  # cold start reconciles records, not media
+    from app.jobs import run_next
+    assert run_next()
     assert (vid, jid, True) in calls
     with SessionLocal() as db:
         db.get(Video, vid).status = "ready"

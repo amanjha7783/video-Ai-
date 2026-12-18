@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import tempfile
 import time
 from contextlib import closing
-import shutil
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app import storage
 from app.core.config import settings
-from app.database import SessionLocal
+from app.jobs import LeaseLost, fence_worker, worker_session
 from app.models import BoardVector, LectureNote, Slide, SlideExtractionJob, Video
 from app.services.embeddings import embed_texts
 from app.services.providers.registry import get_provider
@@ -38,23 +40,43 @@ TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
 def get_video_slides_dir(user_id: str, video_id: str) -> Path:
     """Get absolute directory for a video's extracted slides."""
-    p = SLIDES_DIR / str(user_id) / str(video_id)
+    p = storage.asset_path(SLIDES_DIR, f"{user_id}/{video_id}")
     p.mkdir(parents=True, exist_ok=True)
     return p
 
 
-def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional[dict[str, Any]] = None) -> None:
+def _may_have_published(db: Session, video_id: str, target: Path) -> bool:
+    """A lost COMMIT acknowledgement is not proof of a rollback."""
+    try:
+        with Session(bind=db.get_bind()) as check:
+            return (
+                check.query(Slide.id)
+                .filter(
+                    Slide.video_id == video_id,
+                    Slide.image_filename.startswith(target.name + "/", autoescape=True),
+                )
+                .first()
+                is not None
+            )
+    except SQLAlchemyError:
+        # Keep uncertain files for reconciliation, never break a published gallery.
+        logging.getLogger(__name__).warning("board_publication_unconfirmed")
+        return True
+
+
+def run_slide_extraction_job(video_id: str, job_id: str, user_settings: dict[str, Any] | None = None) -> None:
     """Execute the full slide extraction pipeline as a background task."""
-    db: Session = SessionLocal()
+    db: Session = worker_session()
     scratch = tempfile.TemporaryDirectory(dir=TEMP_DIR)
     target = None
     published = False
+    publishing = False
     last_update = 0.0
 
-    def checkpoint():
+    def checkpoint() -> None:
         state = db.query(SlideExtractionJob.status).filter_by(id=job_id).scalar()
         if state != "processing":
-            raise RuntimeError("Extraction cancelled.")
+            raise LeaseLost("Extraction cancelled.")
 
     try:
         job = db.query(SlideExtractionJob).filter(SlideExtractionJob.id == job_id).first()
@@ -87,6 +109,7 @@ def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional
             max_slides=settings.slide_max_extracted,
         )
 
+        fence_worker(db)
         claimed = (
             db.query(SlideExtractionJob)
             .filter_by(id=job_id)
@@ -100,12 +123,14 @@ def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional
         # Step 1: Resolve video source file
         video_source_path: Path
 
-        if video.status == "failed" and video.source_type in {"direct", "generic_extractor"}:
+        if video.status == "failed":
             raise ValueError("Retry the media download first.")
         if video.media_filename:
-            video_source_path = UPLOADS_DIR / video.media_filename
+            video_source_path = storage.asset_path(UPLOADS_DIR, video.media_filename)
             if not video_source_path.is_file():
-                raise FileNotFoundError(f"Uploaded media file '{video.media_filename}' is missing from storage.")
+                raise FileNotFoundError(
+                    f"Uploaded media file '{video.media_filename}' is missing from storage."
+                )
         elif video.source_url:
             job.current_stage = "downloading_video"
             job.progress = 8.0
@@ -124,13 +149,15 @@ def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional
                 job.current_stage = msg[:50]
                 db.commit()
 
-            meta = provider.download(video.source_url, str(temp_video_path), progress_callback=download_progress)
+            meta = provider.download(
+                video.source_url, str(temp_video_path), progress_callback=download_progress
+            )
             checkpoint()
             if temp_video_path.stat().st_size > settings.slide_max_video_size_mb * 1024**2:
                 raise ValueError("Downloaded file exceeds configured limit.")
             video_source_path = temp_video_path
-            if meta.title and video.title.startswith("YouTube video"):
-                video.title = meta.title
+            if meta.title and video.title.startswith(("YouTube video", "Public lecture")):
+                video.title = meta.title[:500]
                 db.commit()
         else:
             raise ValueError("Video has neither an uploaded file nor a valid source URL.")
@@ -186,15 +213,9 @@ def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional
             db.commit()
             try:
                 vectors = dict(zip(texts, embed_texts(texts)))
-            except Exception:
+            except (ImportError, OSError, RuntimeError, ValueError):
                 logging.getLogger(__name__).warning("board_vectors_unavailable")
             checkpoint()
-        old_files = db.query(Slide.image_filename).filter_by(video_id=video.id).all()
-        previous = {Path(name).parts[0] for (name,) in old_files if len(Path(name).parts) == 2}
-        # Swap records only after all output files have been produced.
-        db.query(LectureNote).filter_by(video_id=video.id).delete()
-        db.query(Slide).filter(Slide.video_id == video.id).delete()
-
         saved_slides_info = []
         stored = []
         for slide_obj in accepted:
@@ -213,7 +234,6 @@ def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional
                 section_start=slide_obj.section_start,
                 ocr_text=slide_obj.ocr_text,
             )
-            db.add(db_slide)
             stored.append(db_slide)
             saved_slides_info.append(
                 {
@@ -224,9 +244,11 @@ def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional
                 }
             )
 
-        # Step 5: Generate PDF and ZIP export
+        # Generate expensive exports before acquiring any write locks. In
+        # particular, SQLite must remain writable for heartbeats and cancellation.
         job.current_stage = "generating_pdf"
         job.progress = 90.0
+        db.commit()
 
         pdf_path = video_slide_dir / "slides.pdf"
         generate_slide_pdf(
@@ -235,7 +257,7 @@ def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional
             str(pdf_path),
             video_title=video.title,
         )
-        job.pdf_filename = f"{target.name}/slides.pdf"
+        checkpoint()
 
         zip_path = video_slide_dir / "slides.zip"
         generate_slide_zip(
@@ -244,21 +266,38 @@ def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional
             str(zip_path),
             video_title=video.title,
         )
+        # Keep the lock order identical to cancellation: claim, then board.
+        # Nothing in the previous gallery is removed until both exports exist.
+        fence_worker(db)
+        if (
+            not db.query(SlideExtractionJob)
+            .filter_by(id=job_id, status="processing")
+            .update({"current_stage": "publishing"}, synchronize_session=False)
+        ):
+            raise LeaseLost("Board extraction cancelled.")
+        old_files = db.query(Slide.image_filename).filter_by(video_id=video.id).all()
+        previous = {Path(name).parts[0] for (name,) in old_files if len(Path(name).parts) == 2}
+        db.query(LectureNote).filter_by(video_id=video.id).delete()
+        db.query(Slide).filter(Slide.video_id == video.id).delete()
+        db.add_all(stored)
+        job.pdf_filename = f"{target.name}/slides.pdf"
         job.zip_filename = f"{target.name}/slides.zip"
-
-        checkpoint()
+        storage.retire(db, video, boards_only=True)
+        for asset in target.iterdir():
+            if asset.is_file():
+                storage.mirror(db, video, "boards", f"{target.name}/{asset.name}", asset)
         if vectors:
             db.flush()
             for slide in stored:
                 if slide.ocr_text in vectors:
                     db.add(BoardVector(slide_id=slide.id, embedding=vectors[slide.ocr_text]))
 
-        # Finalize job
         job.status = "completed"
         job.progress = 100.0
         job.current_stage = "completed"
-        job.completed_at = datetime.now(timezone.utc)
+        job.completed_at = datetime.now(UTC)
         job.error_message = None
+        publishing = True
         db.commit()
 
         published = True
@@ -266,20 +305,34 @@ def run_slide_extraction_job(video_id: str, job_id: str, user_settings: Optional
             obsolete = (root / name).resolve()
             if name.startswith("run-") and obsolete.parent == root.resolve() and obsolete != target:
                 shutil.rmtree(obsolete, ignore_errors=True)
-    except Exception as exc:
+    except (LeaseLost, OSError, SQLAlchemyError):
         db.rollback()
-        job = db.get(SlideExtractionJob, job_id)
-        if job and job.status != "cancelled":
-            logging.getLogger(__name__).warning("board_job_failed %s %s", job_id, type(exc).__name__)
-            job.status = job.current_stage = "failed"
-            job.error_message = (
-                str(exc)[:300]
-                if isinstance(exc, ValueError)
-                else ("Extraction failed. Check media availability, FFmpeg and the sampling settings.")
+        raise
+    except (RuntimeError, ValueError) as exc:
+        db.rollback()
+        fence_worker(db)
+        if (
+            db.query(SlideExtractionJob)
+            .filter_by(id=job_id, video_id=video_id)
+            .filter(SlideExtractionJob.status.in_(("pending", "processing")))
+            .update(
+                {
+                    "status": "failed",
+                    "current_stage": "failed",
+                    "error_message": "Extraction failed. Check media availability, FFmpeg and the sampling settings.",
+                },
+                synchronize_session=False,
             )
+        ):
+            logging.getLogger(__name__).warning("board_job_failed %s %s", job_id, type(exc).__name__)
             db.commit()
     finally:
-        if target and not published and target.resolve().parent == root.resolve():
+        db.close()
+        if (
+            target
+            and not published
+            and target.resolve().parent == root.resolve()
+            and (not publishing or not _may_have_published(db, video_id, target))
+        ):
             shutil.rmtree(target, ignore_errors=True)
         scratch.cleanup()
-        db.close()

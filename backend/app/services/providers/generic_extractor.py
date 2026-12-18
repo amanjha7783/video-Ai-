@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 from urllib.parse import urlparse
 
 from app.core.config import settings
-from app.services.providers.base import BaseVideoProvider, VideoMetadata, transfer_guard
+from app.services.providers.base import (
+    BaseVideoProvider,
+    ExtractorLogger,
+    VideoMetadata,
+    require_extractor_egress,
+    transfer_guard,
+)
 
 
 class GenericExtractorProvider(BaseVideoProvider):
@@ -13,15 +20,17 @@ class GenericExtractorProvider(BaseVideoProvider):
 
     name: str = "generic_extractor"
 
-    EXCLUDED_HOSTS = {
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "youtu.be",
-        "www.youtube-nocookie.com",
-        "localhost",
-        "127.0.0.1",
-    }
+    EXCLUDED_HOSTS = frozenset(
+        {
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            "youtu.be",
+            "www.youtube-nocookie.com",
+            "localhost",
+            "127.0.0.1",
+        }
+    )
 
     def can_handle(self, url: str) -> bool:
         parsed = urlparse(url.strip())
@@ -32,10 +41,19 @@ class GenericExtractorProvider(BaseVideoProvider):
             return False
 
         # Known common domains supported by yt-dlp
-        supported_domains = ["vimeo.com", "dailymotion.com", "dai.ly", "ted.com", "coursera.org", "bilibili.com", "archive.org"]
+        supported_domains = [
+            "vimeo.com",
+            "dailymotion.com",
+            "dai.ly",
+            "ted.com",
+            "coursera.org",
+            "bilibili.com",
+            "archive.org",
+        ]
         return any(hostname == d or hostname.endswith("." + d) for d in supported_domains)
 
     def get_metadata(self, url: str) -> VideoMetadata:
+        require_extractor_egress()
         try:
             import yt_dlp
         except ImportError as exc:
@@ -43,6 +61,9 @@ class GenericExtractorProvider(BaseVideoProvider):
 
         opts = {
             "extract_flat": True,
+            "logger": ExtractorLogger(),
+            "socket_timeout": 30,
+            "retries": 2,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
@@ -63,14 +84,15 @@ class GenericExtractorProvider(BaseVideoProvider):
                     height=info.get("height"),
                 )
         except Exception as exc:
-            raise RuntimeError(f"Could not retrieve video information from {url}: {exc}") from exc
+            raise RuntimeError("Could not retrieve video information from the provider.") from exc
 
     def download(
         self,
         url: str,
         output_path: str,
-        progress_callback: Optional[Callable[[float, str], None]] = None,
+        progress_callback: Callable[[float, str], None] | None = None,
     ) -> VideoMetadata:
+        require_extractor_egress()
         try:
             import yt_dlp
         except ImportError as exc:
@@ -82,6 +104,7 @@ class GenericExtractorProvider(BaseVideoProvider):
         max_bytes = settings.slide_max_video_size_mb * 1024 * 1024
 
         opts: dict[str, Any] = {
+            "logger": ExtractorLogger(),
             "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best",
             "noplaylist": True,
             "max_filesize": max_bytes,
@@ -97,8 +120,10 @@ class GenericExtractorProvider(BaseVideoProvider):
         opts["noplaylist"] = True
         opts["match_filter"] = lambda info, *, incomplete=False: (
             "Live, restricted or protected streams are unsupported"
-            if info.get("is_live") or info.get("has_drm") or info.get("availability") in
-            {"private", "subscriber_only", "premium_only", "needs_auth"} else None
+            if info.get("is_live")
+            or info.get("has_drm")
+            or info.get("availability") in {"private", "subscriber_only", "premium_only", "needs_auth"}
+            else None
         )
 
         try:
@@ -113,7 +138,11 @@ class GenericExtractorProvider(BaseVideoProvider):
                         out_path.unlink()
                     expected_mp4.rename(out_path)
                 elif not out_path.exists():
-                    candidates = [p for p in out_path.parent.glob(f"{out_path.stem}.*") if p.suffix in {".mkv", ".mp4", ".webm", ".mov"}]
+                    candidates = [
+                        p
+                        for p in out_path.parent.glob(f"{out_path.stem}.*")
+                        if p.suffix in {".mkv", ".mp4", ".webm", ".mov"}
+                    ]
                     if candidates:
                         candidates[0].rename(out_path)
                     else:
@@ -129,4 +158,4 @@ class GenericExtractorProvider(BaseVideoProvider):
                     filesize=out_path.stat().st_size if out_path.exists() else None,
                 )
         except Exception as exc:
-            raise RuntimeError(f"Video download failed for {url}: {exc}") from exc
+            raise RuntimeError("Video download failed. Check availability or upload directly.") from exc

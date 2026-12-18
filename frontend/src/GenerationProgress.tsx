@@ -11,6 +11,7 @@ export function useBatches() {
   const [progress, setProgress] = useState<Progress | null>(null)
   const [paused, setPaused] = useState(false)
   const [running, setRunning] = useState(false)
+  const [finished, setFinished] = useState(false)
   const stop = useRef(false)
   useEffect(
     () => () => {
@@ -22,11 +23,13 @@ export function useBatches() {
   async function generate(path: string, inputs: Record<string, unknown>) {
     stop.current = false
     setRunning(true)
+    setFinished(false)
     setPaused(false)
     try {
       do {
         const { data } = await api.post(path, { ...inputs, incremental: true })
         if (data.done !== false) {
+          setFinished(true)
           setProgress(null)
           setPaused(false)
           return data
@@ -52,7 +55,9 @@ export function useBatches() {
     paused,
     pause,
     running,
+    finished,
     clear: () => {
+      setFinished(false)
       setProgress(null)
       setPaused(false)
     },
@@ -60,12 +65,13 @@ export function useBatches() {
 }
 
 export function GenerationProgress({ batches, unit }: { batches: ReturnType<typeof useBatches>; unit: string }) {
-  const { progress, pause, paused, running } = batches
-  if (!progress && !running) return null
+  const { progress, pause, paused, running, finished } = batches
+  if (!progress && !running)
+    return <span className="sr-only" role="status">{finished ? `Finished generating ${unit}.` : ''}</span>
   return (
     <div className="generation-progress">
-      <div role="status">
-        <b>
+      <div className="batch-heading">
+        <b role="status">
           {progress ? (
             <>
               {progress.completed.toLocaleString()} of {progress.total.toLocaleString()} {unit} saved
@@ -73,10 +79,9 @@ export function GenerationProgress({ batches, unit }: { batches: ReturnType<type
           ) : (
             <>Preparing {unit}…</>
           )}
+          {paused && (running ? ' · Pausing after this batch…' : ' · Paused. Use the same settings and generate again to resume.')}
         </b>
-        {paused ? (
-          <span>{running ? 'Pausing after this batch…' : 'Use the same settings and generate again to resume.'}</span>
-        ) : (
+        {!paused && (
           <button className="secondary-btn" onClick={pause}>
             Pause after this batch
           </button>

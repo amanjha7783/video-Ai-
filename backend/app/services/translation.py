@@ -96,7 +96,7 @@ def translate_study_items(items):
                 and not re.search(
                     r"\b(hai|hain|tha|thi|hota|hoti|ka|ki|ke|ko|kya|kyun|kaise|mein|aur|agar|toh|se|karo|liye|hoga|hogi)\b",
                     text,
-                    re.I,
+                    re.IGNORECASE,
                 )
                 and len(re.findall("[a-zA-Z]{2,}", text)) >= 2
             ):

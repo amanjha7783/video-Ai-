@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+
 from app.services import transcription
 
 
@@ -16,7 +17,7 @@ def test_transcription_preserves_script_and_times(monkeypatch):
     monkeypatch.setattr(transcription, "get_whisper_model", lambda: SimpleNamespace(transcribe=transcribe))
     rows, language, duration = transcription.transcribe_audio("unused")
     assert language == "hi" and duration == 18.0
-    assert rows == [dict(segment_index=0, text="हिन्दी and English", start=5.2, end=8.9, speaker=None)]
+    assert rows == [{"segment_index": 0, "text": "हिन्दी and English", "start": 5.2, "end": 8.9, "speaker": None}]
 
 
 def test_no_speech_after_vad(monkeypatch):

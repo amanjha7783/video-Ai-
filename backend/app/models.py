@@ -1,18 +1,28 @@
-from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text
-from sqlalchemy.orm import relationship
-from app.database import Base
-from app.core.config import settings
+from datetime import UTC, datetime
 
-if settings.database_url.startswith("postgresql"):
-    from pgvector.sqlalchemy import Vector
-    embedding_type = Vector(settings.embedding_dimensions)
-else:
-    embedding_type = JSON
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.orm import relationship
+
+from app.core.config import settings
+from app.database import Base
+
+embedding_type = JSON().with_variant(Vector(settings.embedding_dimensions), "postgresql")
 
 
 def utcnow():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class User(Base):
@@ -32,6 +42,9 @@ class Video(Base):
     source_type = Column(String(30), nullable=False)
     source_url = Column(Text, nullable=True)
     media_filename = Column(String(500), nullable=True)
+    content_sha256 = Column(String(64))
+    size_bytes = Column(BigInteger)
+    original_segments = Column(JSON(none_as_null=True))
     thumbnail_url = Column(Text, nullable=True)
     duration = Column(Float, nullable=True)
     language = Column(String(20), nullable=True)
@@ -57,6 +70,8 @@ class TranscriptSegment(Base):
     start = Column(Float, nullable=False)
     end = Column(Float, nullable=False)
     speaker = Column(String(100), nullable=True)
+    confidence = Column(Float)
+    words = Column(JSON(none_as_null=True))
     video = relationship("Video", back_populates="segments")
 
 
@@ -173,6 +188,19 @@ class LectureNote(Base):
     content = Column(JSON, nullable=False)
 
 
+class NoteEdit(Base):
+    """Keep authored text exportable even after a source change invalidates generated notes."""
+
+    __tablename__ = "note_edits"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    video_id = Column(String(36), ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
+    language = Column(String(20), nullable=False)
+    start = Column(Float, nullable=False)
+    title = Column(String(240), nullable=False)
+    explanation = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class BoardVector(Base):
     __tablename__ = "board_vectors"
     slide_id = Column(Integer, ForeignKey("slides.id", ondelete="CASCADE"), primary_key=True)
@@ -186,3 +214,71 @@ class GenerationDraft(Base):
     language = Column(String(20), primary_key=True)
     signature = Column(String(64), nullable=False)
     items = Column(JSON, nullable=False)
+
+
+class ProcessingJob(Base):
+    """One schedulable unit per video; board history remains in slide_extraction_jobs."""
+
+    __tablename__ = "processing_jobs"
+    video_id = Column(String(36), ForeignKey("videos.id", ondelete="CASCADE"), primary_key=True)
+    slide_job_id = Column(String(36))
+    speech = Column(Boolean, nullable=False)
+    status = Column(String(16), nullable=False, index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    available_at = Column(BigInteger, nullable=False, index=True)
+    lease_token = Column(String(36))
+    lease_until = Column(BigInteger)
+    heartbeat_at = Column(BigInteger)
+    deadline = Column(BigInteger)
+    error_code = Column(String(64))
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class WorkerPulse(Base):
+    __tablename__ = "worker_pulses"
+    id = Column(String(36), primary_key=True)
+    seen = Column(BigInteger, nullable=False, index=True)
+
+
+class LocalCleanup(Base):
+    """Persist deletion intent independently of the video and its cascading rows."""
+
+    __tablename__ = "local_cleanup"
+    video_id = Column(String(36), primary_key=True)
+    user_id = Column(String(36), nullable=False)
+    media_filename = Column(String(500))
+    gallery_only = Column(Boolean, nullable=False)
+    due = Column(BigInteger, nullable=False, index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+
+
+class StoredObject(Base):
+    """Durable mirror/cleanup outbox; intentionally survives deletion of its parent."""
+
+    __tablename__ = "stored_objects"
+    key = Column(String(750), primary_key=True)
+    user_id = Column(String(36), index=True, nullable=False)
+    video_id = Column(String(36), index=True, nullable=False)
+    state = Column(String(16), nullable=False, index=True)
+    size_bytes = Column(BigInteger, nullable=False)
+    due = Column(BigInteger, nullable=False, index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    title = Column(String(500))
+
+
+class LearningTask(Base):
+    """Short-lived request/result envelope. Never contains binary media."""
+
+    __tablename__ = "learning_tasks"
+    id = Column(String(36), primary_key=True)
+    video_id = Column(String(36), ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    action = Column(String(50), nullable=False)
+    arguments = Column(JSON, nullable=False)
+    active_key = Column(String(64), unique=True)
+    status = Column(String(16), nullable=False, index=True)
+    created = Column(BigInteger, nullable=False)
+    lease_until = Column(BigInteger)
+    expires = Column(BigInteger, nullable=False, index=True)
+    result = Column(JSON(none_as_null=True))
+    http_status = Column(Integer)

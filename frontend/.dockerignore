@@ -1,4 +1,10 @@
-node_modules
-.env
-dist
-*.tsbuildinfo
+*
+!package.json
+!package-lock.json
+!nginx.conf
+!index.html
+!tsconfig.json
+!vite.config.ts
+!src/
+!src/**
+**/.env*

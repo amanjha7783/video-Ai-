@@ -6,6 +6,9 @@ export const api = axios.create({ baseURL: `${API_URL}/api` })
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('videomind_token')
   if (token) config.headers.Authorization = `Bearer ${token}`
+  if (['post', 'put', 'patch'].includes(config.method || '') || config.responseType === 'blob') {
+    config.headers.Prefer = 'respond-async'
+  }
   return config
 })
 
@@ -76,7 +79,25 @@ export async function downloadSlideZip(videoId: string, title = 'slides') {
 }
 
 api.interceptors.response.use(
-  (response) => response,
+  async (response) => {
+    if (response.status !== 202 || response.config.url?.startsWith('/tasks/')) return response
+    // A queued PDF request uses responseType=blob even for the JSON ticket.
+    const ticket = response.data instanceof Blob ? JSON.parse(await response.data.text()) : response.data
+    if (!ticket?.task_id) return response
+    const taskId = encodeURIComponent(ticket.task_id)
+    const owner = response.config.headers.Authorization
+    let result = response
+    while (result.status === 202) {
+      await new Promise((resolve) => window.setTimeout(resolve, 1000))
+      if (!owner || `Bearer ${localStorage.getItem('videomind_token')}` !== owner) {
+        throw new axios.CanceledError('Session changed.')
+      }
+      result = await api.get(`/tasks/${taskId}`, {
+        signal: response.config.signal, responseType: response.config.responseType,
+      })
+    }
+    return result
+  },
   async (error) => {
     if (error.response?.data instanceof Blob) {
       try {

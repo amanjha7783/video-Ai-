@@ -1,7 +1,8 @@
 from types import SimpleNamespace
+
 from app.database import SessionLocal
-from app.services import rag
 from app.models import Video
+from app.services import rag
 
 
 def test_rank_fusion_and_multilingual_terms():
@@ -28,7 +29,7 @@ def test_timestamp_ocr_and_missing_evidence(lecture):
 
 
 def test_vector_ranking_and_per_video_isolation(lecture, monkeypatch):
-    client, base = lecture
+    _client, base = lecture
     vid = base.split("/")[-1]
 
     def encode(values):
@@ -37,7 +38,7 @@ def test_vector_ranking_and_per_video_isolation(lecture, monkeypatch):
     monkeypatch.setattr(rag, "embed_texts", encode)
     with SessionLocal() as db:
         video = db.get(Video, vid)
-        rag.index_video(db, video, [dict(text="hello world", start=10, end=12)])
+        rag.index_video(db, video, [{"text": "hello world", "start": 10, "end": 12}])
         db.commit()
         assert rag.retrieve(db, vid, "नमस्ते")[0]["text"] == "hello world"
         assert rag.retrieve(db, "other-video", "नमस्ते") == []

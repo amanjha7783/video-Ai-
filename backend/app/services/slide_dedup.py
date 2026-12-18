@@ -1,8 +1,8 @@
 """Visual comparison for slide PDFs. Only the analysis copies are resized or masked."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 import cv2
 import numpy as np
@@ -26,15 +26,18 @@ def _corner_window(corner):
     vertical = np.abs(np.diff(patch, axis=1)) > 14
     widths = np.arange(1, patch.shape[1])
     heights = np.arange(1, patch.shape[0])[:, None]
-    top = horizontal[:, :-1].cumsum(axis=1)
-    side = vertical[:-1, :].cumsum(axis=0)
+    # Use the fraction of each edge that is visible. A slide grid may extend
+    # past the camera frame, and a pale wall may blend into the slide.
+    top = horizontal[:, :-1].cumsum(axis=1) / widths
+    side = vertical[:-1, :].cumsum(axis=0) / heights
     candidates = (
         (widths >= 40)
         & (heights >= 28)
         & (widths >= heights * 0.8)
         & (widths <= heights * 2.4)
-        & (top >= 0.65 * widths)
-        & (side >= 0.65 * heights)
+        & (top >= 0.55)
+        & (side >= 0.55)
+        & (top + side >= 1.4)
     )
     if not candidates.any():
         return None
@@ -74,7 +77,10 @@ def _same_slide(first: SlideView, other: SlideView) -> bool:
         h2, w2 = other.insets[corner]
         if abs(h - h2) <= 3 and abs(w - w2) <= 3:
             dy, dx = corner
-            delta[::dy, ::dx][:max(h, h2) + 1, :max(w, w2) + 1] = 0
+            region = delta[::dy, ::dx][: max(h, h2) + 1, : max(w, w2) + 1]
+            # Replacing an entire corner illustration is a content change.
+            if cv2.countNonZero(cv2.compare(region, 32, cv2.CMP_GT)) < region.size * 0.5:
+                region[:] = 0
 
     # At 512 x 288, moving a mouse pointer usually leaves two tiny marks.
     # Large, faint annotations and small, high-contrast glyphs both matter.
@@ -89,16 +95,23 @@ def _same_slide(first: SlideView, other: SlideView) -> bool:
     return all(w <= 7 and h <= 10 for _, _, w, h, _ in cv2.connectedComponentsWithStats(strong)[2][1:])
 
 
-def unique_pdf_slides(slides: Sequence[dict], base_dir: Path) -> list[dict]:
-    """Keep the first included occurrence, including when a slide returns later."""
-    kept, views = [], []
-    for slide in slides:
+def slide_representatives(slides: Sequence[dict], base_dir: Path) -> list[int | None]:
+    """Map each capture to the first selected occurrence of the same slide."""
+    result, views = [], []
+    for index, slide in enumerate(slides):
         name = slide.get("image_filename") or slide.get("image_path")
         if not name or not (base_dir / name).is_file():
+            result.append(None)
             continue
         view = _describe(base_dir / name)
-        if any(_same_slide(previous, view) for previous in reversed(views)):
-            continue
-        kept.append(slide)
-        views.append(view)
-    return kept
+        match = next((i for i, previous in reversed(views) if _same_slide(previous, view)), None)
+        if match is None:
+            views.append((index, view))
+            match = index
+        result.append(match)
+    return result
+
+
+def unique_pdf_slides(slides: Sequence[dict], base_dir: Path) -> list[dict]:
+    matches = slide_representatives(slides, base_dir)
+    return [slide for i, slide in enumerate(slides) if matches[i] == i]

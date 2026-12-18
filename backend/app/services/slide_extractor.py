@@ -1,19 +1,21 @@
 from __future__ import annotations
 
-import json
 import io
-from collections.abc import Iterable
+import json
+import math
 import subprocess
+import threading
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
 
 import cv2
 import numpy as np
 from PIL import Image
 
 from app.core.config import settings
-from app.services.boards import BoardTracker, ssim
+from app.services.boards import BoardReader, BoardTracker, ssim
+from app.services.media import INPUT_OPTIONS, MAX_PIXELS
 
 
 @dataclass
@@ -33,7 +35,7 @@ class ExtractedSlideCandidate:
 
 def format_timestamp(seconds: float) -> str:
     """Format seconds into HH:MM:SS string."""
-    s = max(0, int(round(seconds)))
+    s = max(0, round(seconds))
     h = s // 3600
     m = (s % 3600) // 60
     sec = s % 60
@@ -46,10 +48,7 @@ def get_video_info(video_path: str) -> dict:
         "ffprobe",
         "-v",
         "error",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-format_whitelist",
-        "mov,matroska,webm,avi,mpeg,mpegts,asf,flv",
+        *INPUT_OPTIONS,
         "-select_streams",
         "v:0",
         "-show_entries",
@@ -59,31 +58,35 @@ def get_video_info(video_path: str) -> dict:
         video_path,
     ]
     try:
-        proc = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
+        proc = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True, timeout=30
+        )
         data = json.loads(proc.stdout)
-    except Exception as exc:
-        raise RuntimeError(f"FFprobe could not read video metadata: {exc}") from exc
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise RuntimeError("FFprobe could not read video metadata.") from exc
 
     streams = data.get("streams", [])
     if not streams:
         raise RuntimeError("No video stream found in the media file.")
 
     v_stream = streams[0]
-    width = int(v_stream.get("width") or 1280)
-    height = int(v_stream.get("height") or 720)
+    width = int(v_stream.get("width") or 0)
+    height = int(v_stream.get("height") or 0)
+    if width < 1 or height < 1 or width * height > MAX_PIXELS:
+        raise ValueError("Unsupported video dimensions.")
 
-    duration = 0.0
-    if "duration" in v_stream and v_stream["duration"]:
-        try:
-            duration = float(v_stream["duration"])
-        except ValueError:
-            pass
-
-    if duration <= 0 and "format" in data and "duration" in data["format"]:
-        try:
-            duration = float(data["format"]["duration"])
-        except ValueError:
-            pass
+    durations = []
+    for stream in (v_stream, data.get("format", {})):
+        value = stream.get("duration")
+        if value in (None, "N/A", ""):
+            continue
+        seconds = float(value)
+        if not math.isfinite(seconds) or seconds > settings.slide_max_duration_minutes * 60:
+            raise ValueError("Invalid video duration or duration limit exceeded.")
+        durations.append(seconds)
+    duration = max(durations, default=0)
+    if duration <= 0:
+        raise ValueError("Video duration unavailable.")
 
     fps = 30.0
     r_frame_rate = v_stream.get("r_frame_rate", "30/1")
@@ -166,13 +169,12 @@ class SlideExtractor:
             "-v",
             "error",
             "-nostdin",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-format_whitelist",
-            "mov,matroska,webm,avi,mpeg,mpegts,asf,flv",
+            *INPUT_OPTIONS,
             "-i",
             video_path,
             "-an",
+            "-t",
+            str(settings.slide_max_duration_minutes * 60),
             "-vf",
             f"fps={rate}:round=up,scale={self.output_width}:1920:force_original_aspect_ratio=decrease:force_divisible_by=2",
             "-frames:v",
@@ -188,6 +190,10 @@ class SlideExtractor:
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             pending = bytearray()
             index = 0
+            # wait(timeout) alone doesn't bound a blocked read from the decoder pipe.
+            deadline = threading.Timer(3600, proc.kill)
+            deadline.daemon = True
+            deadline.start()
             try:
                 while block := proc.stdout.read(65536):
                     pending.extend(block)
@@ -200,6 +206,7 @@ class SlideExtractor:
                 if proc.wait(timeout=30) or not index:
                     raise RuntimeError("FFmpeg could not decode the video.")
             finally:
+                deadline.cancel()
                 if proc.poll() is None:
                     proc.kill()
 
@@ -220,14 +227,11 @@ class SlideExtractor:
         self,
         candidates: Iterable,
         output_dir: str,
-        progress_callback: Optional[Callable[[float, str], None]] = None,
+        progress_callback: Callable[[float, str], None] | None = None,
         duration: float = 0,
     ) -> list[ExtractedSlideCandidate]:
         folder = Path(output_dir)
         folder.mkdir(parents=True, exist_ok=True)
-        tracker = BoardTracker(
-            self.detection_threshold, self.similarity_threshold, self.min_interval_seconds, self.duplicate_removal
-        )
         accepted = []
 
         def save(frame):
@@ -257,15 +261,19 @@ class SlideExtractor:
             )
 
         self.processed = 0
-        for idx, time, source in candidates:
-            self.processed += 1
-            save(tracker.feed(source if isinstance(source, bytes) else Path(source).read_bytes(), time))
-            if progress_callback and idx % 5 == 0:
-                progress_callback(
-                    25 + 55 * min(1, time / duration) if duration else 35, f"Comparing boards · {idx + 1} frames"
-                )
-            if len(accepted) >= self.max_slides:
-                break
-        if len(accepted) < self.max_slides:
-            save(tracker.finish())
+        with BoardReader() as reader:
+            tracker = BoardTracker(self.detection_threshold, self.similarity_threshold,
+                                   self.min_interval_seconds, self.duplicate_removal, reader)
+            for idx, time, source in candidates:
+                self.processed += 1
+                save(tracker.feed(source if isinstance(source, bytes) else Path(source).read_bytes(), time))
+                if progress_callback and idx % 5 == 0:
+                    progress_callback(
+                        25 + 55 * min(1, time / duration) if duration else 35,
+                        f"Comparing boards · {idx + 1} frames",
+                    )
+                if len(accepted) >= self.max_slides:
+                    break
+            if len(accepted) < self.max_slides:
+                save(tracker.finish())
         return accepted

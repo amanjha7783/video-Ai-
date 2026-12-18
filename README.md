@@ -51,7 +51,13 @@ flowchart TD
 2. OpenCV looks for a large quadrilateral, rectifies it for comparison when found and falls back to the full frame. Morphology isolates dark marker or light chalk. Phase correlation compensates for small camera shifts. Laplacian sharpness and large foreground or glare regions influence selection.
 3. The tracker compares added and lost strokes. Progressive additions replace the previous partial state. Erasure, a persistent edit or a stable scene change opens a new section. The section start and the chosen frame time are stored separately.
 4. SHA-256, DCT perceptual hashes, local SSIM, stroke differences and optional OCR comparisons help remove returns and preserve changes to formulas. OCR uses confidence filtering. The exported evidence is the full sampled JPEG. No generative model redraws it.
-5. Review **Boards & slides** before exporting. Re-extraction publishes a new gallery on success. The selection controls notes, board retrieval and the board-only PDF. ZIP contains every detected image. Previously extracted galleries need re-extraction to gain OCR and section metadata.
+5. Review **Boards & slides** before exporting. Re-extraction publishes a new gallery on success. The selection controls notes, board retrieval and the board-only PDF. Previously extracted galleries need re-extraction to gain OCR and section metadata.
+
+**Board-only PDF** compares selected screenshots across the whole recording, including older galleries. Download again to skip repeats caused by small cursor movements or a presenter in a fixed corner window. The first selected copy keeps its original timestamp and full image. Tiny edits can be mistaken for cursor motion, and moving camera windows can still produce repeats. The gallery and ZIP keep all extracted images.
+
+**Quick notes PDF** is available on each ready library card, in AI Lecture Notes and in Export. It combines selected slides, timestamped excerpts in the original language and space for handwritten notes. It works with speech alone or slides alone. It samples the transcript and requires no model. If an uploaded video still exists but a selected image is missing, the download can temporarily recover the exact frame by its hash. This can take longer for large videos. It never downloads a remote video for quick notes or replaces saved AI notes.
+
+For explanations, choose **AI Lecture Notes**, select the language (including Hinglish) and choose **Generate & download PDF**. To include new images, extract and select the slides first. Repeated captures of the same board are combined before generating notes.
 
 ### Speech, retrieval and generation
 
@@ -151,6 +157,7 @@ Authenticate with `POST /api/auth/register` or `POST /api/auth/login`. Use a bea
 | Library | `POST /api/videos/upload`, `POST /api/videos/process-url`, `GET /api/videos`, `GET /status`, `POST /retry`, `DELETE /api/videos/{id}` |
 | Playback | `POST /media-ticket`, `GET /media?token=…`. The browser uses an expiring ticket scoped to a video |
 | Speech | `GET/PUT /transcript`, `POST /translate`, `GET /translations`, `GET /translations/{language}`, `GET /subtitles/{language}?fmt=vtt` |
+| Quick notes | `GET /notes/quick.pdf` |
 | Boards | `POST /slides/extract`, `POST /api/videos/slides/extract-url`, `GET /slides/status`, `POST /slides/cancel`, `GET/DELETE /slides` |
 | Review | `PATCH /slides/{slide_id}` with `{"included":false}`, `GET /slides/{slide_id}/image` or `/thumbnail`, `GET /slides/export.pdf` or `/slides/export.zip` |
 | Notes | `POST /notes` with `{"language":"original","mode":"auto","quiz":false}`. Supply zero-based `section` to refresh one section. Preview via `GET /notes?language=original` |

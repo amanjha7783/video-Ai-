@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from PIL import Image
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.pdfgen import canvas
+
 from app.services.documents import draw, lines
 from app.services.slide_dedup import unique_pdf_slides
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import landscape, A4
-from reportlab.pdfgen import canvas
 
 
 def generate_slide_pdf(
@@ -53,7 +54,7 @@ def generate_slide_pdf(
         try:
             with Image.open(full_img_path) as pil_img:
                 img_w, img_h = pil_img.size
-        except Exception:
+        except (OSError, ValueError):
             img_w, img_h = 1280, 720
 
         # Calculate aspect-ratio preserving dimensions to fit inside usable area

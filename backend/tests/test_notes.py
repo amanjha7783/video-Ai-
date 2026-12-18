@@ -2,8 +2,8 @@ import io
 import uuid
 
 import pytest
-from pypdf import PdfReader
 from docx import Document
+from pypdf import PdfReader
 
 from app.database import SessionLocal
 from app.models import User
@@ -53,14 +53,76 @@ def test_private_notes(lecture):
         db.add(User(id=uid, email=f"{uid}@example.org", password_hash="unused"))
         db.commit()
         client.headers["Authorization"] = "Bearer " + create_access_token(uid)
-    for path in ["/notes", "/slides/export.pdf", f"/slides/{sid}/image", "/chat-history", "/transcript"]:
+    for path in [
+        "/notes",
+        "/notes/quick.pdf",
+        "/slides/export.pdf",
+        f"/slides/{sid}/image",
+        "/chat-history",
+        "/transcript",
+    ]:
         assert client.get(base + path).status_code == 404
     assert client.patch(base + f"/slides/{sid}", json={"included": False}).status_code == 404
 
 
-def test_model_sections_preserve_evidence_and_regenerate_one(lecture, monkeypatch):
+def test_quick_notes_with_speech_only_and_no_model_calls(lecture, monkeypatch):
+    from app.models import TranscriptSegment
     from app.services import notes
+
+    client, base = lecture
+    monkeypatch.setattr(notes, "generate", lambda *a, **kw: pytest.fail("Unexpected model request"))
+    for slide in client.get(base + "/slides").json()["slides"]:
+        client.patch(base + f"/slides/{slide['id']}", json={"included": False}).raise_for_status()
+    response = client.get(base + "/notes/quick.pdf")
+    assert response.headers["content-type"] == "application/pdf"
+    page = PdfReader(io.BytesIO(response.content)).pages[0]
+    assert not page.images
+    assert "Transcript excerpts" in page.extract_text() and "00:00:02" in page.extract_text()
+    assert client.get(base + "/notes").status_code == 404
+    with SessionLocal() as db:
+        db.query(TranscriptSegment).filter_by(video_id=base.split("/")[-1]).delete()
+        db.commit()
+    assert client.get(base + "/notes/quick.pdf").status_code == 409
+
+
+def test_quick_notes_recover_only_hash_matching_upload_frames(lecture, monkeypatch, tmp_path):
+    import hashlib
+
+    from app.models import Slide, TranscriptSegment, Video
+    from app.services import quick_notes
+    from app.services.slide_pipeline import get_video_slides_dir
+
+    client, base = lecture
+    monkeypatch.setattr(quick_notes, "UPLOADS_DIR", tmp_path)
+    (tmp_path / "lecture.mp4").touch()
+    with SessionLocal() as db:
+        video = db.get(Video, base.split("/")[-1])
+        video.media_filename = "lecture.mp4"
+        folder = get_video_slides_dir(video.user_id, video.id)
+        images = []
+        for row in db.query(Slide).filter_by(video_id=video.id).order_by(Slide.slide_index):
+            path = folder / row.image_filename
+            images.append(path.read_bytes())
+            row.content_hash = hashlib.sha256(images[-1]).hexdigest()
+            row.image_filename = f"missing-{row.id}.jpg"
+        db.query(TranscriptSegment).filter_by(video_id=video.id).delete()
+        db.commit()
+
+    def samples(*args):
+        yield 1, 5.0, images[0]
+        yield 2, 35.0, images[0]  # Wrong hash, no substitution.
+
+    monkeypatch.setattr(quick_notes.SlideExtractor, "samples", samples)
+    response = client.get(base + "/notes/quick.pdf")
+    pages = PdfReader(io.BytesIO(response.content)).pages
+    assert len(pages) == 1 and pages[0].images[0].data == images[0]
+    assert "Transcript excerpts" not in pages[0].extract_text()
+    assert not list(folder.glob("missing-*.jpg"))
+
+
+def test_model_sections_preserve_evidence_and_regenerate_one(lecture, monkeypatch):
     from app.core.config import settings
+    from app.services import notes
 
     client, base = lecture
     calls = []

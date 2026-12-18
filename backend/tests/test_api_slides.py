@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import io
 import os
-import shutil
 import tempfile
 import uuid
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -13,10 +10,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.database import Base, SessionLocal, engine
-from app.main import app, UPLOADS_DIR
-from app.models import Slide, SlideExtractionJob, User, Video
+from app.main import app
+from app.models import User
 from app.security import create_access_token, hash_password
-from app.services.slide_pipeline import SLIDES_DIR
 
 
 def create_mini_video(path: str) -> None:
@@ -79,6 +75,10 @@ def test_extract_slides_on_uploaded_video(client, auth_user):
         assert upload_res.status_code == 200
         video_data = upload_res.json()
         video_id = video_data["id"]
+        from app.jobs import run_next
+
+        assert video_data["status"] == "queued"
+        assert run_next()
 
         # Call extract slides
         extract_res = client.post(
@@ -90,6 +90,7 @@ def test_extract_slides_on_uploaded_video(client, auth_user):
         extract_data = extract_res.json()
         assert "job_id" in extract_data
         assert extract_data["video_id"] == video_id
+        assert run_next()
 
         # Check status
         status_res = client.get(f"/api/videos/{video_id}/slides/status", headers=headers)

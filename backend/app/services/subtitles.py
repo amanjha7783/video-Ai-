@@ -1,8 +1,8 @@
-from typing import Iterable
+from collections.abc import Iterable
 
 
 def timestamp_srt(seconds: float) -> str:
-    millis = max(0, int(round(seconds * 1000)))
+    millis = max(0, round(seconds * 1000))
     hours, remainder = divmod(millis, 3_600_000)
     minutes, remainder = divmod(remainder, 60_000)
     secs, ms = divmod(remainder, 1000)

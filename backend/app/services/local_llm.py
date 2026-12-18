@@ -1,10 +1,10 @@
 """Lazy CPU inference for the optional local Qwen model. No separate daemon."""
 
 import atexit
-from functools import lru_cache
-from importlib.util import find_spec
 import json
 import logging
+from functools import lru_cache
+from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
 

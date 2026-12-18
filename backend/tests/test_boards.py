@@ -68,6 +68,22 @@ def test_ocr_formula_overrides_visual_match():
     assert not boards.BoardTracker(0.02, 0.88, 1).similar(a, b)
 
 
+def test_ocr_cache_is_bounded_and_job_local(monkeypatch):
+    calls = []
+    monkeypatch.setattr(boards.settings, "ocr_backend", "tesserocr")
+    monkeypatch.setattr(boards.BoardReader, "_native", lambda self, jpeg: calls.append(jpeg) or "")
+    with boards.BoardReader() as reader:
+        reader(b"a")
+        reader(b"a")
+        assert calls == [b"a"]
+        for i in range(80):
+            reader(bytes([i]))
+        assert len(reader.results) <= 64
+    assert not reader.results
+    boards.read_board(b"a")
+    assert calls.count(b"a") == 2
+
+
 def test_ignore_one_frame_cut_and_camera_wobble(tmp_path):
     a = board("First topic", "y = 3x + 1")
     transition = board("Loading", white=True)

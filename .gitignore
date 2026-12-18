@@ -27,6 +27,7 @@ Thumbs.db
 .env
 storage/slides/
 storage/temp/
+output/pdf/
 *.tsbuildinfo
 *.db-*
 *.sqlite*
@@ -35,3 +36,6 @@ storage/temp/
 .venv*/
 storage/models/
 *.gguf
+.a11y-history/
+frontend/test-results/
+frontend/playwright-report/

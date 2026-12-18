@@ -1,21 +1,27 @@
 from __future__ import annotations
 
 import os
-import shutil
 import tempfile
-from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 
 from app.services.providers.direct_url import DirectUrlProvider
-from app.services.providers.registry import detect_platform, get_provider, get_system_capabilities
+from app.services.providers.registry import (
+    detect_platform,
+    get_provider,
+    get_system_capabilities,
+)
 from app.services.providers.youtube import YouTubeProvider
 from app.services.slide_export import generate_slide_pdf, generate_slide_zip
 from app.services.slide_extractor import (
-    SlideExtractor, compute_dhash, compute_sharpness,
-    compute_structural_similarity, format_timestamp, hamming_distance,
+    SlideExtractor,
+    compute_dhash,
+    compute_sharpness,
+    compute_structural_similarity,
+    format_timestamp,
+    hamming_distance,
 )
 
 

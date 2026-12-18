@@ -10,11 +10,12 @@ from pathlib import Path
 from PIL import Image
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont, TTFError
+from reportlab.pdfbase.ttfonts import TTFError, TTFont
 from reportlab.pdfgen.canvas import Canvas
 
 from app.core.config import settings
 from app.services.slide_extractor import format_timestamp
+from app.storage import asset_path
 
 
 @lru_cache(maxsize=1)
@@ -133,7 +134,7 @@ def blocks(section):
     if board:
         yield "Board OCR · verify against the image", board["ocr"] or "Unclear or OCR unavailable"
     for field, label in [
-        ("explanation", "Teacher's words" if section.get("mode") == "excerpts" else "Explanation"),
+        ("explanation", {"excerpts": "Teacher's words", "edited": "Personal notes"}.get(section.get("mode"), "Explanation")),
         ("summary", "Lecture summary"),
         ("takeaways", "Key takeaways"),
         ("revision", "Revision notes"),
@@ -190,7 +191,7 @@ def lecture_pdf(notes, folder):
         page.text(section["title"], 18)
         board = section.get("board")
         if board:
-            path = folder / board["image_filename"]
+            path = asset_path(folder, board["image_filename"])
             with Image.open(path) as image:
                 scale = min(505 / image.width, 320 / image.height)
                 w, h = image.width * scale, image.height * scale
@@ -232,7 +233,7 @@ def lecture_document(notes, folder, fmt):
         tag = format_timestamp(section["start"]) + " · " if "start" in section else ""
         add(tag + section["title"], 2)
         if board := section.get("board"):
-            path = folder / board["image_filename"]
+            path = asset_path(folder, board["image_filename"])
             if doc:
                 doc.add_picture(str(path), width=Inches(6))
             elif fmt == "md":

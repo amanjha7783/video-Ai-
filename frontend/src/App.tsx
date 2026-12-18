@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import {
-  Activity,
   ArrowDownToLine,
   ArrowLeft,
   BookOpen,
@@ -12,10 +11,8 @@ import {
   Clock3,
   Download,
   ExternalLink,
-  FileAudio,
   FileText,
   Film,
-  Globe2,
   Languages,
   Layers,
   Library,
@@ -31,13 +28,11 @@ import {
   RefreshCw,
   Search,
   Send,
-  Settings2,
   SlidersHorizontal,
   Sparkles,
   Subtitles,
   Sun,
   Trash2,
-  UploadCloud,
   Video,
   WandSparkles,
   X,
@@ -56,23 +51,16 @@ import {
 
 import { GenerationProgress, useBatches } from './GenerationProgress'
 import { LectureNotes } from './LectureNotes'
+import { Dashboard, Quota, formatTime, isProcessing, stageLabel, type VideoItem, type Usage } from './Library'
+import { Brand, Signal } from './StudioArt'
+import { QuickNotesButton } from './QuickNotesButton'
+import { useJobPolling } from './useJobPolling'
 
-type VideoItem = {
-  id: string
-  title: string
-  source_type: string
-  source_url?: string
-  thumbnail_url?: string
-  duration?: number
-  language?: string
-  status: string
-  rag_status: string
-  error_message?: string
-  stage?: string
-  progress?: number
-  created_at?: string
+type Segment = {
+  text: string; start: number; end: number; speaker?: string | null
+  confidence?: number | null
+  words?: { word: string; start: number }[] | null
 }
-type Segment = { text: string; start: number; end: number; speaker?: string | null }
 type ChatItem = {
   role: 'user' | 'assistant'
   content: string
@@ -89,6 +77,7 @@ type ChatItem = {
 }
 type SlideItem = {
   id: number
+  available?: boolean
   slide_index: number
   timestamp_seconds: number
   timestamp_formatted: string
@@ -145,23 +134,28 @@ const tabs = [
   { id: 'export', label: 'Export', icon: ArrowDownToLine },
 ]
 
-function formatTime(value = 0) {
-  const s = Math.max(0, Math.floor(value))
-  const h = Math.floor(s / 3600),
-    m = Math.floor((s % 3600) / 60),
-    sec = s % 60
-  return h > 0
-    ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
-    : `${m}:${String(sec).padStart(2, '0')}`
-}
 function errorMessage(error: any) {
   const detail = error?.response?.data?.detail
   if (Array.isArray(detail)) return detail.map((item) => item.msg).join(' · ')
-  return detail || error?.message || 'Something went wrong. Please try again.'
+  return (typeof detail === 'string' && detail) || error?.message || 'Something went wrong. Please try again.'
 }
 
 export default function App() {
   const [token, setToken] = useState(localStorage.getItem('videomind_token') || '')
+  const login = async (email: string, password: string, mode: 'login' | 'register') => {
+    const response = await api.post('/auth/' + mode, { email, password })
+    localStorage.setItem('videomind_token', response.data.access_token)
+    setToken(response.data.access_token)
+  }
+  const logout = useCallback(() => {
+    clearMedia()
+    localStorage.removeItem('videomind_token')
+    setToken('')
+  }, [])
+  return token ? <Session key={token} logout={logout} /> : <AuthScreen onAuth={login} />
+}
+
+function Session({ logout }: { logout: () => void }) {
   const [userEmail, setUserEmail] = useState('')
   const [dark, setDark] = useState(localStorage.getItem('theme') !== 'light')
   const [llm, setLlm] = useState<string | null>(null)
@@ -170,7 +164,7 @@ export default function App() {
       api
         .get('/health')
         .then((res) => setLlm(res.data.llm_provider ?? (res.data.llm_configured ? 'remote' : 'excerpts')))
-        .catch(() => setLlm(null))
+        .catch(() => setLlm('offline'))
     void check()
     const timer = window.setInterval(check, 30000)
     return () => window.clearInterval(timer)
@@ -178,76 +172,151 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('theme', dark ? 'dark' : 'light')
   }, [dark])
-  function newVideo() {
-    setSelected(null)
-    requestAnimationFrame(() => document.getElementById('upload-card')?.scrollIntoView())
-  }
   const [videos, setVideos] = useState<VideoItem[]>([])
   const [selected, setSelected] = useState<VideoItem | null>(null)
   const [loading, setLoading] = useState(false)
+  const [fetching, setFetching] = useState(true)
+  const [filter, setFilter] = useState({ search: '', status: '' })
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [syncError, setSyncError] = useState(false)
+  const [workerOffline, setWorkerOffline] = useState(false)
+  const [usage, setUsage] = useState<Usage | null>(null)
+  const [upload, setUpload] = useState<{ loaded: number; total?: number } | null>(null)
+  const request = useRef<AbortController | null>(null)
+  const libraryRequest = useRef(0)
+  const main = useRef<HTMLElement>(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const checkWorker = () => {
+      void api.get('/ready', { signal: controller.signal })
+        .then(({ data }) => setWorkerOffline(data.worker_online === false))
+        .catch(() => { /* A failed API request doesn't establish worker state. */ })
+    }
+    checkWorker()
+    const timer = window.setInterval(checkWorker, 30000)
+    return () => {
+      controller.abort()
+      window.clearInterval(timer)
+    }
+  }, [])
+
+  const exportAccount = async () => {
+    try {
+      const { data } = await api.get('/account/export', { responseType: 'blob' })
+      const url = URL.createObjectURL(data)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'videomind-account.ndjson'
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (e) {
+      setError(errorMessage(e))
+    }
+  }
+
+  const openVideo = (video: VideoItem | null, target?: string) => {
+    setSelected(video)
+    requestAnimationFrame(() => {
+      const destination = (target && document.getElementById(target)) || main.current
+      destination?.focus()
+      if (destination === main.current) window.scrollTo(0, 0)
+    })
+  }
 
   const refreshVideos = useCallback(async () => {
-    const response = await api.get('/videos')
-    setVideos(response.data)
-    setSelected((old) => (old && response.data.find((v: VideoItem) => v.id === old.id)) || null)
+    const ticket = ++libraryRequest.current
+    const current = () => ticket === libraryRequest.current
+    void api.get('/account/usage')
+      .then(({ data }) => { if (current()) setUsage(data) })
+      .catch(() => { if (current()) setUsage(null) })
+    try {
+      const response = await api.get<VideoItem[]>('/videos')
+      if (!current()) return
+      setVideos(response.data)
+      setSyncError(false)
+      setSelected((old) => old && (response.data.find((v) => v.id === old.id) || null))
+    } catch (e) {
+      if (current()) setSyncError(true)
+      throw e
+    } finally {
+      if (current()) setFetching(false)
+    }
   }, [])
 
   useEffect(() => {
-    if (!token) return
-    api
-      .get('/auth/me')
+    const controller = new AbortController()
+    api.get('/auth/me', { signal: controller.signal })
       .then((res) => setUserEmail(res.data.email))
-      .catch(() => {
-        localStorage.removeItem('videomind_token')
-        setToken('')
+      .catch((e) => {
+        if (controller.signal.aborted) return
+        if (e.response?.status === 401) logout()
+        else setError('Could not load your profile. Check your connection and reload.')
       })
-    refreshVideos().catch((e) => setError(errorMessage(e)))
-  }, [token]) // eslint-disable-line react-hooks/exhaustive-deps
+    void refreshVideos().catch(() => undefined)
+    return () => {
+      controller.abort()
+      request.current?.abort()
+      libraryRequest.current++
+    }
+  }, [logout, refreshVideos])
 
+  const watching = syncError || (!selected && (videos.some(isProcessing) || Boolean(usage?.active_jobs)))
   useEffect(() => {
-    if (!notice && !error) return
-    const timer = window.setTimeout(() => {
-      setNotice('')
-      setError('')
-    }, 5200)
-    return () => window.clearTimeout(timer)
-  }, [notice, error])
+    if (!watching) return
+    let stopped = false
+    let timer: number
+    const schedule = () => {
+      if (!stopped) timer = window.setTimeout(() => {
+        void refreshVideos().catch(() => undefined).finally(schedule)
+      }, 5000)
+    }
+    schedule()
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+    }
+  }, [watching, refreshVideos])
 
-  const login = async (email: string, password: string, mode: 'login' | 'register') => {
-    const response = await api.post(`/auth/${mode === 'login' ? 'login' : 'register'}`, { email, password })
-    localStorage.setItem('videomind_token', response.data.access_token)
-    setToken(response.data.access_token)
-    setUserEmail(response.data.user.email)
-  }
-  const logout = () => {
-    clearMedia()
-    localStorage.removeItem('videomind_token')
-    setToken('')
-    setSelected(null)
-    setVideos([])
-  }
   const addVideo = async (file?: File, url?: string) => {
+    if (request.current) return
+    const controller = new AbortController()
+    request.current = controller
     setLoading(true)
+    setUpload(file ? { loaded: 0 } : null)
     setError('')
     setNotice('')
     try {
+      const options = { signal: controller.signal }
       let response
-      if (file) {
+      if (file && import.meta.env.VITE_STORAGE_ORIGIN && file.size > 6 * 1024 ** 2 &&
+          file.size <= (usage?.resumable_max_bytes ?? 0)) {
+        const { resumableUpload } = await import('./lib/resumable')
+        response = await resumableUpload(file, controller.signal, (loaded) => {
+          if (request.current === controller) setUpload({ loaded, total: file.size })
+        })
+      } else if (file) {
         const body = new FormData()
         body.append('file', file)
-        response = await api.post('/videos/upload', body, { headers: { 'Content-Type': 'multipart/form-data' } })
+        response = await api.post('/videos/upload', body, {
+          ...options,
+          onUploadProgress: ({ loaded, total }) => {
+            if (request.current === controller) setUpload({ loaded, total })
+          },
+        })
       } else {
-        response = await api.post('/videos/process-url', { url })
+        response = await api.post('/videos/process-url', { url }, options)
       }
-      setSelected(response.data)
-      setNotice('Video added. Processing updates appear here automatically.')
-      await refreshVideos()
+      setNotice(file ? 'Upload accepted.' : 'Link accepted.')
+      openVideo(response.data)
+      await refreshVideos().catch(() => undefined)
     } catch (e) {
-      setError(errorMessage(e))
+      if (!controller.signal.aborted) setError(errorMessage(e))
     } finally {
+      request.current = null
       setLoading(false)
+      setUpload(null)
     }
   }
   const removeVideo = async (video: VideoItem) => {
@@ -262,36 +331,28 @@ export default function App() {
     }
   }
 
-  if (!token) return <AuthScreen onAuth={login} />
-
   return (
     <div className={dark ? 'app dark' : 'app light'}>
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark">
-            <BrainCircuit size={22} />
-          </div>
-          <div>
-            <b>VideoMind</b>
-            <span>AI workspace</span>
-          </div>
-        </div>
+      <a className="skip-link" href="#main-content">Skip to main content</a>
+      <aside className="sidebar" aria-label="Workspace navigation">
+        <Brand />
         <div className="side-label">WORKSPACE</div>
-        <button className={`side-link ${!selected ? 'active' : ''}`} onClick={() => setSelected(null)}>
+        <button className={`side-link ${!selected ? 'active' : ''}`} aria-current={!selected ? "page" : undefined} onClick={() => openVideo(null)}>
           <Library size={17} /> My library
         </button>
-        <button className="side-link" onClick={newVideo}>
+        <button className="side-link" onClick={() => openVideo(null, 'choose-video')}>
           <Plus size={17} /> New video
         </button>
         <div className="side-label side-spacer">
-          YOUR LIBRARY <span>{videos.length}</span>
+          RECENT VIDEOS
         </div>
         <div className="side-video-list">
           {videos.slice(0, 7).map((video) => (
             <button
               className={`side-video ${selected?.id === video.id ? 'selected' : ''}`}
               key={video.id}
-              onClick={() => setSelected(video)}
+              onClick={() => openVideo(video)}
+              aria-current={selected?.id === video.id ? 'page' : undefined}
             >
               <Film size={15} />
               <span>{video.title}</span>
@@ -300,6 +361,7 @@ export default function App() {
           {!videos.length && <p className="side-empty">Your processed videos will appear here.</p>}
         </div>
         <div className="sidebar-bottom">
+          <Quota usage={usage} />
           <div className="user-mini">
             <div className="avatar">{userEmail.slice(0, 1).toUpperCase() || 'U'}</div>
             <div className="user-copy">
@@ -310,13 +372,16 @@ export default function App() {
           <button className="side-link" onClick={() => setDark(!dark)}>
             {dark ? <Sun size={17} /> : <Moon size={17} />} {dark ? 'Light mode' : 'Dark mode'}
           </button>
+          <button className="side-link" onClick={exportAccount} title="Export my data">
+            <Download size={17} /> Export my data
+          </button>
           <button className="side-link" onClick={logout}>
             <LogOut size={17} /> Sign out
           </button>
         </div>
       </aside>
 
-      <main className="main-area">
+      <main id="main-content" className="main-area" ref={main} tabIndex={-1}>
         <header className="topbar">
           <div className="breadcrumb">
             <span>Workspace</span>
@@ -324,11 +389,11 @@ export default function App() {
             <b>{selected ? 'Video workspace' : 'My library'}</b>
           </div>
           <div className="topbar-right">
-            <span className="status-dot" />{' '}
+            <span className={llm && llm !== 'offline' ? 'status-dot' : 'status-dot offline'} />{' '}
             <span>
               {llm === null
                 ? 'Checking service'
-                : llm === 'local'
+                : llm === 'offline' ? 'Service unavailable' : llm === 'local'
                   ? 'Local AI · Qwen'
                   : llm === 'remote'
                     ? 'Model configured'
@@ -338,10 +403,10 @@ export default function App() {
           </div>
         </header>
         {notice && (
-          <div className="toast success">
+          <div className="toast success" role="status">
             <Check size={16} />
             {notice}
-            <button onClick={() => setNotice('')}>
+            <button aria-label="Dismiss confirmation" onClick={() => setNotice('')}>
               <X size={14} />
             </button>
           </div>
@@ -350,9 +415,24 @@ export default function App() {
           <div role="alert" className="toast danger">
             <CircleHelp size={16} />
             {error}
-            <button onClick={() => setError('')}>
+            <button aria-label="Dismiss error" onClick={() => setError('')}>
               <X size={14} />
             </button>
+          </div>
+        )}
+        {syncError && <p className="sync-error" role="alert">Library updates unavailable. Retrying…</p>}
+        {workerOffline && (
+          <p className="sync-error" role="status">Processing is offline. Queued work will wait for a worker. Saved lectures remain available.</p>
+        )}
+        {loading && (
+          <div className="upload-status" role="status">
+            {upload ? (
+              <>
+                {upload.total && upload.loaded >= upload.total ? 'Transfer complete. Checking file…'
+                  : upload.total ? 'Uploading · ' + Math.floor(upload.loaded / upload.total * 100) + '%' : 'Uploading video…'}
+                <progress aria-label="Video upload" value={upload.total ? upload.loaded : undefined} max={upload.total} />
+              </>
+            ) : 'Checking link…'}
           </div>
         )}
         {selected ? (
@@ -360,16 +440,20 @@ export default function App() {
             llm={llm}
             key={selected.id}
             video={selected}
-            onBack={() => setSelected(null)}
+            onBack={() => {
+              openVideo(null, 'open-' + selected.id)
+              void refreshVideos().catch(() => undefined)
+            }}
             onUpdated={refreshVideos}
             onError={setError}
           />
         ) : (
-          <Dashboard videos={videos} loading={loading} onAdd={addVideo} onOpen={setSelected} onDelete={removeVideo} />
+          <Dashboard videos={videos} loading={loading} fetching={fetching} usage={usage} filter={filter} onFilter={setFilter}
+            onAdd={addVideo} onOpen={openVideo} onDelete={removeVideo} />
         )}
         <footer className="footer">
           <span>VideoMind AI</span>
-          <span>Multilingual video understanding · RAG-powered learning</span>
+          <span>Lecture workspace</span>
         </footer>
       </main>
     </div>
@@ -401,41 +485,22 @@ function AuthScreen({
   return (
     <div className="auth-page">
       <div className="auth-visual">
-        <div className="auth-brand">
-          <div className="brand-mark">
-            <BrainCircuit size={22} />
-          </div>
-          <b>VideoMind AI</b>
-        </div>
+        <Brand />
         <div className="auth-copy">
-          <div className="eyebrow">
-            <Sparkles size={14} /> YOUR VIDEO KNOWLEDGE STUDIO
-          </div>
+          <div className="eyebrow">LECTURE WORKSPACE</div>
           <h1>
             From classroom
             <br />
             <em>to study guide.</em>
           </h1>
           <p>Find the exact moment a teacher wrote an equation, then review it alongside the explanation.</p>
-          <div className="feature-pills">
-            <span>
-              <Languages size={15} /> Multilingual
-            </span>
-            <span>
-              <BrainCircuit size={15} /> RAG-powered
-            </span>
-            <span>
-              <Subtitles size={15} /> Timestamped
-            </span>
-          </div>
         </div>
-        <div className="visual-orbit orbit-one" />
-        <div className="visual-orbit orbit-two" />
-        <div className="auth-foot">TRANSCRIBE · TRANSLATE · UNDERSTAND</div>
+        <Signal />
+        <div className="auth-foot"><Languages size={17} /> Multilingual transcripts <span /> <Presentation size={17} /> Original boards</div>
       </div>
       <div className="auth-panel">
         <form className="auth-form" onSubmit={submit}>
-          <div className="eyebrow">WELCOME TO VIDEOMIND</div>
+          <div className="eyebrow">VIDEOMIND AI</div>
           <h2>{mode === 'register' ? 'Create your workspace' : 'Welcome back'}</h2>
           <p className="muted">
             {mode === 'register' ? 'Start turning video into knowledge.' : 'Sign in to continue to your video library.'}
@@ -444,6 +509,7 @@ function AuthScreen({
             Email address
             <input
               type="email"
+              autoComplete="username"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
@@ -454,6 +520,7 @@ function AuthScreen({
             Password
             <input
               type="password"
+              autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="At least 8 characters"
@@ -461,14 +528,17 @@ function AuthScreen({
               required
             />
           </label>
-          {error && <div className="inline-error">{error}</div>}
+          {error && <div className="inline-error" role="alert">{error}</div>}
           <button className="primary-btn full" disabled={busy}>
             {busy ? <LoaderCircle className="spin" size={17} /> : null}
             {mode === 'register' ? 'Create account' : 'Sign in'} <ChevronRight size={17} />
           </button>
           <p className="auth-switch">
             {mode === 'register' ? 'Already have an account?' : 'New to VideoMind?'}{' '}
-            <button type="button" onClick={() => setMode(mode === 'register' ? 'login' : 'register')}>
+            <button type="button" disabled={busy} onClick={() => {
+              setMode(mode === 'register' ? 'login' : 'register')
+              setError('')
+            }}>
               {mode === 'register' ? 'Sign in' : 'Create account'}
             </button>
           </p>
@@ -476,232 +546,6 @@ function AuthScreen({
         </form>
       </div>
     </div>
-  )
-}
-
-function Dashboard({
-  videos,
-  loading,
-  onAdd,
-  onOpen,
-  onDelete,
-}: {
-  videos: VideoItem[]
-  loading: boolean
-  onAdd: (file?: File, url?: string) => Promise<void>
-  onOpen: (video: VideoItem) => void
-  onDelete: (video: VideoItem) => void
-}) {
-  const [url, setUrl] = useState('')
-  const [dragging, setDragging] = useState(false)
-  const inputRef = useRef<HTMLInputElement>(null)
-  const [search, setSearch] = useState('')
-  const filtered = useMemo(
-    () => videos.filter((v) => v.title.toLowerCase().includes(search.toLowerCase())),
-    [videos, search],
-  )
-  const submitUrl = async (e: FormEvent) => {
-    e.preventDefault()
-    if (!url.trim()) return
-    await onAdd(undefined, url.trim())
-    setUrl('')
-  }
-  const upload = async (file?: File) => {
-    if (file) await onAdd(file)
-  }
-  return (
-    <div className="page-content dashboard-page">
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">YOUR KNOWLEDGE WORKSPACE</div>
-          <h1>
-            My library<span className="heading-period">.</span>
-          </h1>
-          <p>Add a lecture to follow the transcript, review boards and build study notes.</p>
-        </div>
-        <div className="heading-badge">
-          <Sparkles size={15} /> RAG-powered video intelligence
-        </div>
-      </div>
-      <section className="ingest-grid" id="upload-card">
-        <div
-          className={`upload-card ${dragging ? 'dragging' : ''}`}
-          onDragOver={(e) => {
-            e.preventDefault()
-            setDragging(true)
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault()
-            setDragging(false)
-            upload(e.dataTransfer.files[0])
-          }}
-        >
-          <div className="card-topline">
-            <div className="icon-tile purple">
-              <UploadCloud size={20} />
-            </div>
-            <span className="step-label">01 / UPLOAD</span>
-          </div>
-          <h3>Upload a video</h3>
-          <p>Drop a lecture, tutorial, or recording. Extract transcripts and presentation slides automatically.</p>
-          <button className="primary-btn" onClick={() => inputRef.current?.click()} disabled={loading}>
-            {loading ? <LoaderCircle className="spin" size={16} /> : <Plus size={16} />} Choose video file
-          </button>
-          <input
-            ref={inputRef}
-            type="file"
-            accept="video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,video/webm,.mkv"
-            hidden
-            onChange={(e) => upload(e.target.files?.[0])}
-          />
-          <div className="support-line">
-            <FileAudio size={13} /> MP4, MOV, AVI, MKV, WebM · up to configured limit
-          </div>
-        </div>
-        <div className="url-card">
-          <div className="card-topline">
-            <div className="icon-tile blue">
-              <Globe2 size={20} />
-            </div>
-            <span className="step-label">02 / PUBLIC LINK</span>
-          </div>
-          <h3>Paste a video link</h3>
-          <p>Extract transcripts and presentation slides from YouTube or direct public video links.</p>
-          <form onSubmit={submitUrl} className="url-form">
-            <input
-              type="url"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              placeholder="https://www.youtube.com/watch?v=..."
-              required
-            />
-            <button className="primary-btn" disabled={loading || !url.trim()}>
-              {loading ? <LoaderCircle className="spin" size={16} /> : <ArrowDownToLine size={16} />} Process link
-            </button>
-          </form>
-          <div className="support-line">
-            <Globe2 size={13} /> YouTube, direct video URLs · platform access rules apply
-          </div>
-        </div>
-      </section>
-      <section className="dashboard-slide-banner">
-        <div>
-          <div className="eyebrow">
-            <Sparkles size={13} /> AI LECTURE NOTES
-          </div>
-          <h3>Keep the board next to the explanation</h3>
-          <p>
-            Review selected frames, check the board text and download a study guide with timestamps and original images.
-          </p>
-        </div>
-        <button className="secondary-btn" onClick={() => inputRef.current?.click()}>
-          <Presentation size={15} /> Add a lecture
-        </button>
-      </section>
-
-      <section className="library-section">
-        <div className="section-heading">
-          <div>
-            <div className="eyebrow">RECENT WORK</div>
-            <h2>
-              Your videos <span className="count-pill">{videos.length}</span>
-            </h2>
-          </div>
-          <div className="search-box">
-            <Search size={16} />
-            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search your library" />
-          </div>
-        </div>
-        {filtered.length ? (
-          <div className="video-grid">
-            {filtered.map((video) => (
-              <VideoCard key={video.id} video={video} onOpen={() => onOpen(video)} onDelete={() => onDelete(video)} />
-            ))}
-          </div>
-        ) : (
-          <div className="empty-state">
-            <div className="empty-icon">
-              <Film size={26} />
-            </div>
-            <h3>{videos.length ? 'No matching videos' : 'Your library is ready'}</h3>
-            <p>
-              {videos.length
-                ? 'Try another title or clear your search.'
-                : 'Upload a video or paste a public YouTube link to create your first transcript.'}
-            </p>
-          </div>
-        )}
-      </section>
-      <section className="workflow-strip">
-        <div>
-          <span className="workflow-number">01</span>
-          <b>Transcribe</b>
-          <small>Speech to timestamped text</small>
-        </div>
-        <ChevronRight size={16} />
-        <div>
-          <span className="workflow-number">02</span>
-          <b>Index with RAG</b>
-          <small>Chunks, embeddings, retrieval</small>
-        </div>
-        <ChevronRight size={16} />
-        <div>
-          <span className="workflow-number">03</span>
-          <b>Understand</b>
-          <small>Chat, translate, learn, export</small>
-        </div>
-      </section>
-    </div>
-  )
-}
-
-function VideoCard({ video, onOpen, onDelete }: { video: VideoItem; onOpen: () => void; onDelete: () => void }) {
-  const ready = video.status === 'ready'
-  return (
-    <article className="video-card">
-      <button className="video-thumb" onClick={onOpen}>
-        {video.thumbnail_url ? (
-          <img src={video.thumbnail_url} alt="Video thumbnail" />
-        ) : (
-          <div className="thumb-placeholder">
-            <Film size={28} />
-          </div>
-        )}
-        <span className={`status-chip ${ready ? 'ready' : video.status === 'failed' ? 'failed' : 'working'}`}>
-          {ready ? (
-            <Check size={12} />
-          ) : video.status === 'failed' ? (
-            <X size={12} />
-          ) : (
-            <LoaderCircle size={12} className="spin" />
-          )}
-          {video.status}
-        </span>
-      </button>
-      <div className="video-card-body">
-        <button className="video-title" onClick={onOpen}>
-          {video.title}
-        </button>
-        <div className="video-meta">
-          <span>
-            <Languages size={12} /> {video.language || 'Detecting language'}
-          </span>
-          <span>
-            <Clock3 size={12} /> {video.duration ? formatTime(video.duration) : '—'}
-          </span>
-        </div>
-        <div className="video-card-footer">
-          <span className={`rag-label ${video.rag_status === 'indexed' ? 'ok' : ''}`}>
-            <span /> {video.rag_status === 'indexed' ? 'RAG indexed' : video.rag_status.replace('_', ' ')}
-          </span>
-          <button className="icon-button danger-hover" onClick={onDelete} title="Delete video">
-            <Trash2 size={15} />
-          </button>
-        </div>
-        {video.error_message && <p className="card-error">{video.error_message}</p>}
-      </div>
-    </article>
   )
 }
 
@@ -719,14 +563,22 @@ function VideoWorkspace({
   onError: (message: string) => void
 }) {
   const [mediaReady, setMediaReady] = useState(false)
-  useEffect(() => {
-    void prepareMedia(video.id)
-      .then(() => setMediaReady(true))
-      .catch((e) => onError(errorMessage(e)))
+  const [mediaFailed, setMediaFailed] = useState(false)
+  const openMedia = useCallback(async () => {
+    setMediaFailed(false)
+    try {
+      await prepareMedia(video.id)
+      setMediaReady(true)
+    } catch {
+      setMediaFailed(true)
+    }
   }, [video.id])
+  useEffect(() => { void openMedia() }, [openMedia])
   const [activeTab, setActiveTab] = useState('transcript')
   const [currentVideo, setCurrentVideo] = useState(video)
   const [segments, setSegments] = useState<Segment[]>([])
+  const [revision, setRevision] = useState<string>()
+  const [chapterScope, setChapterScope] = useState('')
   const [translation, setTranslation] = useState<Segment[]>([])
   const [targetLanguage, setTargetLanguage] = useState(video.language === 'hi' ? 'en' : 'hi')
   const translationBatches = useBatches()
@@ -748,6 +600,9 @@ function VideoWorkspace({
   const [count, setCount] = useState(10)
   const [chapters, setChapters] = useState<any[]>([])
   const [search, setSearch] = useState('')
+  const [semanticQuery, setSemanticQuery] = useState('')
+  const [searched, setSearched] = useState(false)
+  const [saved, setSaved] = useState(false)
   const [searchResults, setSearchResults] = useState<any[]>([])
   const [busy, setBusy] = useState(false)
   const [saveBusy, setSaveBusy] = useState(false)
@@ -757,6 +612,7 @@ function VideoWorkspace({
   const [activeTime, setActiveTime] = useState(0)
   const [translationLanguages, setTranslationLanguages] = useState<string[]>([])
   const [slides, setSlides] = useState<SlideItem[]>([])
+  const [missingSlides, setMissingSlides] = useState(0)
   const [slideJob, setSlideJob] = useState<SlideJob | null>(null)
   const [slideBusy, setSlideBusy] = useState(false)
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null)
@@ -767,73 +623,53 @@ function VideoWorkspace({
   const [slideMinInterval, setSlideMinInterval] = useState(1.5)
   const [slideDedupe, setSlideDedupe] = useState(true)
   const videoRef = useRef<HTMLVideoElement>(null)
-  const transcriptRef = useRef<HTMLDivElement>(null)
+  const [frozenStart, setFrozenStart] = useState<number | null>(null)
+  const dialog = useRef<HTMLDialogElement>(null)
+  const previewOpen = lightboxIndex !== null && Boolean(slides[lightboxIndex])
+  useEffect(() => {
+    if (previewOpen) dialog.current?.showModal()
+  }, [previewOpen])
 
-  const fetchSlides = useCallback(async () => {
-    try {
-      const [statusRes, listRes] = await Promise.all([
-        api.get(`/videos/${video.id}/slides/status`),
-        api.get(`/videos/${video.id}/slides`),
-      ])
-      setSlideJob(statusRes.data)
-      setSlides(listRes.data.slides || [])
-    } catch {
-      // Ignore initial loading
-    }
+  const readBoards = useCallback(async (signal: AbortSignal) => {
+    const { data } = await api.get<SlideJob>(`/videos/${video.id}/slides/status`, { signal })
+    setSlideJob(data)
+    if (data.status === 'processing' || data.status === 'pending') return true
+    const list = await api.get(`/videos/${video.id}/slides`, { signal })
+    const gallery: SlideItem[] = list.data.slides || []
+    const available = gallery.filter((slide) => slide.available !== false)
+    setSlides(available)
+    setMissingSlides(gallery.length - available.length)
+    return false
   }, [video.id])
+  const boards = useJobPolling(readBoards)
 
-  const refresh = useCallback(async () => {
-    const [statusRes, transcriptRes, translationsRes, chaptersRes, chatRes] = await Promise.all([
-      api.get(`/videos/${video.id}`),
-      api.get(`/videos/${video.id}/transcript`),
-      api.get(`/videos/${video.id}/translations`),
-      api.get(`/videos/${video.id}/chapters`),
-      api.get(`/videos/${video.id}/chat-history`),
+  const readLecture = useCallback(async (signal: AbortSignal) => {
+    const { data } = await api.get<VideoItem>(`/videos/${video.id}`, { signal })
+    setCurrentVideo(data)
+    if (isProcessing(data)) return true
+    const [transcript, translations, chapterList, history] = await Promise.all([
+      api.get(`/videos/${video.id}/transcript`, { signal }),
+      api.get(`/videos/${video.id}/translations`, { signal }),
+      api.get(`/videos/${video.id}/chapters`, { signal }),
+      api.get(`/videos/${video.id}/chat-history`, { signal }),
     ])
-    setCurrentVideo((old) => ({ ...old, ...statusRes.data }))
-    setSegments(transcriptRes.data.segments || [])
+    setSegments(transcript.data.segments || [])
+    setRevision(transcript.data.revision)
     setTranslationLanguages(
-      translationsRes.data.filter((item: { stale?: boolean }) => !item.stale).map((item: any) => item.language),
+      translations.data.filter((item: { stale?: boolean }) => !item.stale).map((item: { language: string }) => item.language),
     )
-    setChapters(chaptersRes.data || [])
-    setChat(chatRes.data || [])
+    setChapters(chapterList.data || [])
+    setChat(history.data || [])
+    return false
   }, [video.id])
-
+  const lecture = useJobPolling(readLecture)
+  const working = isProcessing(currentVideo)
+  const extracting = slideJob?.status === 'processing' || slideJob?.status === 'pending'
+  const wasWorking = useRef(working || extracting)
   useEffect(() => {
-    refresh().catch((e) => onError(errorMessage(e)))
-  }, [refresh])
-  useEffect(() => {
-    fetchSlides()
-  }, [fetchSlides])
-  useEffect(() => {
-    if (!slideJob || (slideJob.status !== 'processing' && slideJob.status !== 'pending')) return
-    const id = window.setInterval(() => {
-      fetchSlides()
-    }, 2200)
-    return () => window.clearInterval(id)
-  }, [slideJob?.status, fetchSlides])
-
-  useEffect(() => {
-    if (lightboxIndex === null) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLightboxIndex(null)
-      else if (e.key === 'ArrowRight' && lightboxIndex < slides.length - 1) setLightboxIndex(lightboxIndex + 1)
-      else if (e.key === 'ArrowLeft' && lightboxIndex > 0) setLightboxIndex(lightboxIndex - 1)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [lightboxIndex, slides.length])
-
-  useEffect(() => {
-    if (currentVideo.status === 'ready' || currentVideo.status === 'failed') {
-      void onUpdated().catch(() => undefined)
-      return
-    }
-    const id = window.setInterval(() => {
-      refresh().catch(() => undefined)
-    }, 3000)
-    return () => window.clearInterval(id)
-  }, [currentVideo.status, refresh])
+    if (wasWorking.current && !working && !extracting) void onUpdated().catch(() => undefined)
+    wasWorking.current = working || extracting
+  }, [working, extracting, onUpdated])
 
   const triggerSlideExtract = async () => {
     setSlideBusy(true)
@@ -846,6 +682,7 @@ function VideoWorkspace({
         duplicate_removal: slideDedupe,
       })
       setSlideJob(res.data)
+      boards.restart()
       setActiveTab('slides')
     } catch (e) {
       onError(errorMessage(e))
@@ -860,7 +697,7 @@ function VideoWorkspace({
       try {
         await api.patch('/videos/' + video.id + '/slides/' + slide.id, { included: !slide.included })
       } catch (error) {
-        await fetchSlides()
+        boards.restart()
         throw error
       }
     })
@@ -870,6 +707,7 @@ function VideoWorkspace({
     try {
       await api.delete(`/videos/${video.id}/slides`)
       setSlides([])
+      setMissingSlides(0)
       setSlideJob({
         status: 'not_started',
         progress: 0,
@@ -942,6 +780,7 @@ function VideoWorkspace({
         const response = await api.post(`/videos/${video.id}/chat`, {
           question: text,
           language: chatLanguage,
+          chapter: Number(chapterScope) || undefined,
           top_k: 5,
         })
         setChat((old) => [...old, { role: 'assistant', content: response.data.answer, sources: response.data.sources }])
@@ -967,20 +806,29 @@ function VideoWorkspace({
         params: { language: chapterLanguage },
       })
       setChapters(response.data.chapters || [])
+      setChapterScope('')
+      setSearchResults([])
+      setSearched(false)
       setActiveTab('chapters')
     })
   const searchTranscript = () =>
     runAction(async () => {
-      const response = await api.post(`/videos/${video.id}/search`, { query: search, top_k: 10 })
+      const response = await api.post(`/videos/${video.id}/search`, {
+        query: semanticQuery, top_k: 10, chapter: Number(chapterScope) || undefined,
+      })
+      setSearched(true)
       setSearchResults(response.data.results || [])
     })
   const saveTranscript = () =>
     runAction(async () => {
       setSaveBusy(true)
-      const normalized = segments.map((segment, index) => ({ ...segment, segment_index: index }))
+      const normalized = segments.map(({ text, start, end, speaker }) => ({ text, start, end, speaker }))
       try {
-        await api.put('/videos/' + video.id + '/transcript', { segments: normalized })
-        await refresh()
+        await api.put('/videos/' + video.id + '/transcript', { segments: normalized, revision })
+        lecture.restart()
+        setSaved(true)
+        setSearchResults([])
+        setSearched(false)
         setSelectedLanguage('original')
         setTranslation([])
       } finally {
@@ -1021,8 +869,19 @@ function VideoWorkspace({
   const activeIndex = displayedSegments.findIndex((s) => activeTime >= s.start && activeTime < s.end)
   const upcoming = displayedSegments.findIndex((s) => s.start > activeTime)
   const nearest = activeIndex >= 0 ? activeIndex : upcoming < 0 ? displayedSegments.length - 1 : upcoming
-  const peekStart = Math.max(0, nearest - 2)
+  const peekStart = frozenStart ?? Math.max(0, nearest - 2)
   const included = slides.filter((s) => s.included).length
+  const scopePicker = chapters.length > 0 && (
+    <select className="scope-picker" aria-label="Search and chat scope" value={chapterScope} disabled={busy}
+      onChange={(e) => {
+        setChapterScope(e.target.value)
+        setSearched(false)
+        setSearchResults([])
+      }}>
+      <option value="">Entire lecture</option>
+      {chapters.map((ch, i) => <option key={i} value={i + 1}>{i + 1}. {ch.title}</option>)}
+    </select>
+  )
   const messagesRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const box = messagesRef.current
@@ -1035,7 +894,8 @@ function VideoWorkspace({
         <button className="back-link" onClick={onBack}>
           Back to library
         </button>
-        <p role="status">Opening lecture…</p>
+        {mediaFailed ? <div role="alert">Could not open the media. <button className="secondary-btn" onClick={openMedia}>Retry</button></div>
+          : <p role="status">Opening lecture…</p>}
       </div>
     )
   return (
@@ -1048,7 +908,6 @@ function VideoWorkspace({
           <div className="eyebrow">VIDEO WORKSPACE / {currentVideo.source_type.toUpperCase()}</div>
           <h1>
             {currentVideo.title}
-            <span className="heading-period">.</span>
           </h1>
           <div className="workspace-meta">
             <span>
@@ -1062,29 +921,28 @@ function VideoWorkspace({
             </span>
           </div>
         </div>
-        <div className={`status-chip ${isReady ? 'ready' : currentVideo.status === 'failed' ? 'failed' : 'working'}`}>
-          {isReady ? <Check size={13} /> : <LoaderCircle className="spin" size={13} />}
+        <div role="status" className={`status-chip ${isReady ? 'ready' : working ? 'working' : 'failed'}`}>
+          {isReady ? <Check size={13} /> : working ? <LoaderCircle className="spin" size={13} /> : <CircleHelp size={13} />}
           {currentVideo.status}
         </div>
       </div>
+      {(lecture.stale || boards.stale) && (
+        <p role="alert" className="sync-error">
+          {lecture.stale && boards.stale ? 'Lecture and board' : lecture.stale ? 'Lecture' : 'Board'} updates unavailable. Retrying…
+        </p>
+      )}
       {!isReady && (
-        <div className="processing-banner">
-          <LoaderCircle className="spin" size={18} />
+        <div className="processing-banner" role="status">
+          {working ? <LoaderCircle className="spin" size={18} /> : <CircleHelp size={18} />}
           <div>
-            <b>
-              {currentVideo.status === 'failed'
-                ? 'Processing failed'
-                : (currentVideo.stage || 'Processing') + ' · ' + Math.round(currentVideo.progress || 0) + '%'}
-            </b>
-            <span>
-              {currentVideo.error_message ||
-                'Extracting speech, creating transcript segments, and indexing them for semantic search. This page refreshes automatically.'}
-            </span>
+            <b>{stageLabel(currentVideo)}{working && currentVideo.progress != null ? ' · ' + Math.floor(currentVideo.progress) + '%' : ''}</b>
+            {working && <progress aria-label="Transcription progress" max={100} value={currentVideo.progress} />}
+            <span>{currentVideo.error_message || (working ? 'Processing continues in the background. You can return to your library.' : 'Processing stopped.')}</span>
           </div>
         </div>
       )}
       {isReady && currentVideo.rag_status !== 'indexed' && (
-        <div className="warning-banner">
+        <div className="warning-banner" role="status">
           <CircleHelp size={17} />
           <span>
             {currentVideo.error_message || 'Transcript unavailable. Review the board gallery for visual material.'}
@@ -1099,6 +957,7 @@ function VideoWorkspace({
             runAction(async () => {
               const res = await api.post('/videos/' + video.id + '/retry')
               setCurrentVideo(res.data)
+              lecture.restart()
             })
           }
         >
@@ -1116,10 +975,14 @@ function VideoWorkspace({
                 allowFullScreen
               />
             </div>
+          ) : working && currentVideo.source_type !== 'upload' ? (
+            <div className="player-placeholder"><Video size={36} /> Preparing the video preview…</div>
           ) : ['upload', 'direct', 'generic_extractor'].includes(currentVideo.source_type) ? (
             <video
               ref={videoRef}
               className="video-player"
+              aria-label={currentVideo.title}
+              preload="metadata"
               src={mediaUrl(video.id)}
               controls
               onTimeUpdate={(e) => setActiveTime(e.currentTarget.currentTime)}
@@ -1150,11 +1013,14 @@ function VideoWorkspace({
             </div>
             <span className="segment-count">{displayedSegments.length} segments</span>
           </div>
-          <div className="peek-segments" ref={transcriptRef}>
+          <div className="peek-segments"
+            onFocus={() => setFrozenStart(peekStart)}
+            onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setFrozenStart(null) }}>
             {displayedSegments.slice(peekStart, peekStart + 7).map((segment, index) => (
               <button
-                key={index}
-                className={`peek-segment ${activeTime >= segment.start && activeTime <= segment.end ? 'active' : ''}`}
+                key={peekStart + index}
+                aria-current={activeTime >= segment.start && activeTime < segment.end ? 'time' : undefined}
+                className={`peek-segment ${activeTime >= segment.start && activeTime < segment.end ? 'active' : ''}`}
                 onClick={() => seek(segment.start)}
               >
                 <span>{formatTime(segment.start)}</span>
@@ -1162,7 +1028,10 @@ function VideoWorkspace({
               </button>
             ))}
             {displayedSegments.length > 7 && (
-              <button className="view-all" onClick={() => setActiveTab('transcript')}>
+              <button className="view-all" onClick={() => {
+                setActiveTab('transcript')
+                requestAnimationFrame(() => document.getElementById('transcript-search')?.focus())
+              }}>
                 View complete transcript <ChevronRight size={14} />
               </button>
             )}
@@ -1172,17 +1041,18 @@ function VideoWorkspace({
           </div>
         </div>
       </div>
-      <div className="workspace-tabs">
+      <div className="workspace-tabs" role="group" aria-label="Lecture tools">
         {tabs.map((tab) => {
           const Icon = tab.icon
           return (
-            <button key={tab.id} className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}>
+            <button key={tab.id} aria-pressed={activeTab === tab.id} aria-controls="workspace-panel"
+              className={activeTab === tab.id ? 'active' : ''} onClick={() => setActiveTab(tab.id)}>
               <Icon size={15} /> {tab.label}
             </button>
           )
         })}
       </div>
-      <section className="workspace-panel">
+      <section className="workspace-panel" id="workspace-panel" aria-label={tabs.find((t) => t.id === activeTab)?.label}>
         {activeTab === 'transcript' && (
           <div className="tool-layout">
             <div className="tool-main">
@@ -1203,6 +1073,9 @@ function VideoWorkspace({
                 <div className="search-box">
                   <Search size={15} />
                   <input
+                    id="transcript-search"
+                    aria-label="Find in transcript"
+                    type="search"
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                     placeholder="Find a word or phrase"
@@ -1212,9 +1085,12 @@ function VideoWorkspace({
                   {segments.reduce((sum, item) => sum + item.text.split(/\s+/).filter(Boolean).length, 0)} words
                 </span>
               </div>
+              <div role="status" className="transcript-status">
+                {saved && 'Transcript saved. '}{search && `${filteredSegments.length} matching segments`}
+              </div>
               <div className="segment-list">
                 {filteredSegments.map((segment, index) => (
-                  <div className="editable-segment" key={`${segment.start}-${index}`}>
+                  <div className={`editable-segment ${segment.start <= activeTime && segment.end > activeTime ? 'active' : ''}`} key={`${segment.start}-${index}`}>
                     <button className="timestamp-button" onClick={() => seek(segment.start)}>
                       {formatTime(segment.start)}
                       <span>↗</span>
@@ -1222,14 +1098,32 @@ function VideoWorkspace({
                     <textarea
                       aria-label={'Transcript at ' + formatTime(segment.start)}
                       value={segment.text}
-                      onChange={(e) =>
+                      disabled={!isReady || saveBusy}
+                      onChange={(e) => {
+                        setSaved(false)
                         setSegments((old) =>
-                          old.map((item) => (item === segment ? { ...item, text: e.target.value } : item)),
+                          old.map((item) => (item === segment
+                            ? { ...item, text: e.target.value, confidence: null, words: null } : item)),
                         )
-                      }
+                      }}
                       rows={Math.max(1, Math.min(4, Math.ceil(segment.text.length / 100)))}
                     />
-                    {segment.speaker && <small>{segment.speaker}</small>}
+                    {(segment.speaker || segment.confidence != null) && (
+                      <small className="speech-quality">
+                        {segment.speaker && <span>{segment.speaker}</span>}
+                        {segment.confidence != null && <span>Speech model score {segment.confidence.toFixed(2)} / 1</span>}
+                      </small>
+                    )}
+                    {!!segment.words?.length && (
+                      <details className="word-timings">
+                        <summary>Jump to a word</summary>
+                        {segment.words.map((word, i) => (
+                          <button key={i} type="button" title={formatTime(word.start)} onClick={() => seek(word.start)}>
+                            {word.word}
+                          </button>
+                        ))}
+                      </details>
+                    )}
                   </div>
                 ))}
                 {!filteredSegments.length && (
@@ -1244,10 +1138,11 @@ function VideoWorkspace({
                 <div className="icon-tile purple">
                   <BrainCircuit size={18} />
                 </div>
-                <h3>RAG knowledge index</h3>
+                <h3>Lecture search</h3>
                 <p>
-                  Transcript chunks are embedded and stored with timestamps. Ask questions to retrieve relevant moments
-                  from this video.
+                  {currentVideo.rag_status === 'indexed'
+                    ? 'Find a concept across speech and readable boards. Select a result to play that moment.'
+                    : 'Search the available transcript and board text by keyword.'}
                 </p>
                 <div className="aside-stat">
                   <span>Index status</span>
@@ -1262,19 +1157,28 @@ function VideoWorkspace({
                 <h3>Search by meaning</h3>
                 <p>Try a natural-language query to locate concepts even when the exact words are different.</p>
                 <div className="stacked-input">
+                  {scopePicker}
                   <input
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
+                    aria-label="Search by meaning"
+                    value={semanticQuery}
+                    onChange={(e) => {
+                      setSemanticQuery(e.target.value)
+                      setSearched(false)
+                      setSearchResults([])
+                    }}
                     placeholder="e.g. explain gradient descent"
                   />
-                  <button className="primary-btn full" onClick={searchTranscript} disabled={busy || !search.trim()}>
+                  <button className="primary-btn full" onClick={searchTranscript} disabled={busy || !semanticQuery.trim()}>
                     <Search size={15} /> Semantic search
                   </button>
                 </div>
+                <div role="status" className="transcript-status">
+                  {searched && `${searchResults.length} relevant moment${searchResults.length === 1 ? '' : 's'}`}
+                </div>
                 {searchResults.map((r, i) => (
-                  <button className="search-result" key={i} onClick={() => seek(r.start)}>
+                  <button className="search-result" key={i} onClick={() => seek(r.seek ?? r.start)}>
                     <span>
-                      {formatTime(r.start)} ·{' '}
+                      {formatTime(r.seek ?? r.start)} ·{' '}
                       {r.source === 'board' ? 'Board text' : r.source === 'image' ? 'Board' : 'Speech'}
                     </span>
                     <p>{r.text}</p>
@@ -1287,6 +1191,12 @@ function VideoWorkspace({
         {activeTab === 'notes' && (
           <LectureNotes
             videoId={video.id}
+            title={currentVideo.title}
+            canExtract={
+              !slides.length && !slideBusy && slideJob?.status !== 'processing' && slideJob?.status !== 'pending'
+            }
+            extractSlides={triggerSlideExtract}
+            hasSpeech={segments.length > 0}
             llm={llm}
             languages={languages}
             included={included}
@@ -1299,6 +1209,16 @@ function VideoWorkspace({
         )}
         {activeTab === 'slides' && (
           <div className="slides-view">
+            <span role="status" className="sr-only">
+              {slideJob?.status === 'completed' ? `Extraction complete, ${slides.length} boards available` : ''}
+            </span>
+            {slideJob?.status === 'cancelled' && <p role="status">Board extraction cancelled.</p>}
+            {missingSlides > 0 && (
+              <p className="note-hint" role="status">
+                {missingSlides} saved slide images are missing. Extract slides again to rebuild the gallery. Quick notes
+                can still use the transcript.
+              </p>
+            )}
             <div className="slides-header-bar">
               <div>
                 <div className="eyebrow">AI SLIDE EXTRACTOR</div>
@@ -1316,6 +1236,9 @@ function VideoWorkspace({
                     </span>
                   )}
                 </div>
+                {slides.length > 1 && (
+                  <p className="note-hint">The PDF skips repeated slides. The ZIP keeps every screenshot.</p>
+                )}
               </div>
               <div className="slide-action-btns">
                 {slides.length > 0 && (
@@ -1333,7 +1256,7 @@ function VideoWorkspace({
                     >
                       <Layers size={14} /> All images · ZIP
                     </button>
-                    <button className="secondary-btn" onClick={() => setShowSettings(!showSettings)}>
+                    <button className="secondary-btn" aria-expanded={showSettings} onClick={() => setShowSettings(!showSettings)}>
                       <SlidersHorizontal size={14} /> Settings
                     </button>
                     <button
@@ -1405,13 +1328,13 @@ function VideoWorkspace({
                     checked={slideDedupe}
                     onChange={(e) => setSlideDedupe(e.target.checked)}
                   />
-                  <label htmlFor="dedupe">Remove repeated boards across the lecture</label>
+                  <label htmlFor="dedupe">Filter repeated boards during extraction</label>
                 </div>
                 <button
                   className="primary-btn"
                   style={{ width: 'fit-content', marginTop: '6px' }}
                   onClick={triggerSlideExtract}
-                  disabled={slideBusy || slideJob?.status === 'processing'}
+                  disabled={slideBusy || extracting}
                 >
                   {slideBusy ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />} Start Extraction
                   with these settings
@@ -1421,30 +1344,25 @@ function VideoWorkspace({
 
             {slideJob && (slideJob.status === 'processing' || slideJob.status === 'pending') && (
               <div className="slides-progress-card">
-                <div className="progress-topline">
+                <div className="progress-topline" role="status">
                   <span className="progress-stage-title">
                     <LoaderCircle className="spin" size={17} />
                     Stage: {slideJob.current_stage.replace(/_/g, ' ').toUpperCase()}
                   </span>
-                  <span className="progress-pct">{Math.round(slideJob.progress)}%</span>
+                  <span className="progress-pct">{Math.floor(slideJob.progress)}%</span>
                 </div>
                 <button
                   className="secondary-btn"
                   onClick={() =>
                     runAction(async () => {
                       await api.post('/videos/' + video.id + '/slides/cancel')
-                      await fetchSlides()
+                      boards.restart()
                     })
                   }
                 >
                   Cancel extraction
                 </button>
-                <div className="progress-track">
-                  <div
-                    className="progress-bar-fill"
-                    style={{ width: `${Math.max(5, Math.min(100, slideJob.progress))}%` }}
-                  />
-                </div>
+                <progress aria-label="Board extraction progress" max={100} value={slideJob.progress} />
                 <div className="progress-details">
                   <span>
                     Frames analyzed: <b>{slideJob.total_frames_processed}</b>
@@ -1453,7 +1371,7 @@ function VideoWorkspace({
                     Unique slides detected: <b>{slideJob.total_slides_detected}</b>
                   </span>
                   <span>
-                    Status: <b>Processing in background...</b>
+                    Status: <b>{slideJob.status}</b>
                   </span>
                 </div>
               </div>
@@ -1461,6 +1379,7 @@ function VideoWorkspace({
 
             {slideJob?.status === 'failed' && (
               <div
+                role="alert"
                 className="inline-error"
                 style={{
                   padding: '14px 18px',
@@ -1521,20 +1440,20 @@ function VideoWorkspace({
                       <button
                         className="slide-thumb-wrap"
                         onClick={() => setLightboxIndex(idx)}
-                        title="Click to view full slide"
                       >
+                        <span className="sr-only">Preview </span>
                         <img
                           src={slideThumbnailUrl(video.id, slide.id)}
-                          alt={`Slide ${slide.slide_index}`}
+                          alt=""
                           loading="lazy"
                         />
                         <span className="slide-num-chip">SLIDE {String(slide.slide_index).padStart(2, '0')}</span>
                         <span className="slide-time-chip">
-                          <Clock3 size={11} /> {slide.timestamp_formatted}
+                          <Clock3 size={11} aria-hidden="true" /> {slide.timestamp_formatted}
                         </span>
-                        <div className="slide-overlay-btn">
+                        <span className="slide-overlay-btn" aria-hidden="true">
                           <Maximize2 size={24} />
-                        </div>
+                        </span>
                       </button>
                       <div className="slide-card-body">
                         <label className="check-row">
@@ -1575,28 +1494,27 @@ function VideoWorkspace({
             )}
 
             {lightboxIndex !== null && slides[lightboxIndex] && (
-              <div className="slide-lightbox-backdrop" onClick={() => setLightboxIndex(null)}>
-                <div
-                  role="dialog"
-                  aria-label="Board preview"
-                  aria-modal="true"
-                  className="slide-lightbox-modal"
-                  onClick={(e) => e.stopPropagation()}
-                >
+              <dialog className="slide-lightbox-backdrop" aria-label="Board preview" ref={dialog}
+                onClick={(event) => { if (event.target === event.currentTarget) dialog.current?.close() }}
+                onClose={() => setLightboxIndex(null)}
+                onKeyDown={(event) => {
+                  if (event.key === 'ArrowRight') setLightboxIndex(Math.min(slides.length - 1, lightboxIndex + 1))
+                  if (event.key === 'ArrowLeft') setLightboxIndex(Math.max(0, lightboxIndex - 1))
+                }}>
+                <div className="slide-lightbox-modal">
                   <div className="lightbox-header">
-                    <b>
+                    <div role="status"><b>
                       <Presentation size={18} color="#9b8cff" />
                       Slide {slides[lightboxIndex].slide_index} of {slides.length}
                       <span className="slide-time-chip" style={{ position: 'static' }}>
                         <Clock3 size={11} /> {slides[lightboxIndex].timestamp_formatted}
                       </span>
-                    </b>
+                    </b></div>
                     <div className="lightbox-header-actions">
                       <button
-                        autoFocus
                         aria-label="Close preview"
                         className="icon-button"
-                        onClick={() => setLightboxIndex(null)}
+                        onClick={() => dialog.current?.close()}
                       >
                         <X size={18} />
                       </button>
@@ -1607,24 +1525,22 @@ function VideoWorkspace({
                       src={slideImageUrl(video.id, slides[lightboxIndex].id)}
                       alt={`Slide ${slides[lightboxIndex].slide_index}`}
                     />
-                    {lightboxIndex > 0 && (
                       <button
+                        disabled={lightboxIndex === 0}
                         className="lightbox-nav-btn prev"
                         onClick={() => setLightboxIndex(lightboxIndex - 1)}
                         title="Previous slide (Left Arrow)"
                       >
                         <ChevronLeft size={22} />
                       </button>
-                    )}
-                    {lightboxIndex < slides.length - 1 && (
                       <button
+                        disabled={lightboxIndex === slides.length - 1}
                         className="lightbox-nav-btn next"
                         onClick={() => setLightboxIndex(lightboxIndex + 1)}
                         title="Next slide (Right Arrow)"
                       >
                         <ChevronRight size={22} />
                       </button>
-                    )}
                   </div>
                   <div className="lightbox-footer">
                     <span>Use Left/Right arrow keys to navigate · Esc to close</span>
@@ -1633,7 +1549,7 @@ function VideoWorkspace({
                         className="lightbox-footer-btn"
                         onClick={() => {
                           seek(slides[lightboxIndex].timestamp_seconds)
-                          setLightboxIndex(null)
+                          dialog.current?.close()
                         }}
                       >
                         <Play size={12} /> Jump to {slides[lightboxIndex].timestamp_formatted} in Video
@@ -1650,7 +1566,7 @@ function VideoWorkspace({
                     </div>
                   </div>
                 </div>
-              </div>
+              </dialog>
             )}
           </div>
         )}
@@ -1840,6 +1756,7 @@ function VideoWorkspace({
                   <p className="muted">Sources include speech and readable board text. Select a time to replay it.</p>
                 </div>
                 <div className="chat-header-tools">
+                  {scopePicker}
                   <select
                     aria-label="Answer language"
                     value={chatLanguage}
@@ -1854,7 +1771,7 @@ function VideoWorkspace({
                   </select>
                 </div>
               </div>
-              <div className="chat-messages" ref={messagesRef} aria-live="polite">
+              <div className="chat-messages" ref={messagesRef} role="log" tabIndex={0} aria-label="Conversation">
                 {chat.length ? (
                   chat.map((message, index) => (
                     <div className={`chat-message ${message.role}`} key={index}>
@@ -1929,6 +1846,7 @@ function VideoWorkspace({
                 }}
               >
                 <input
+                  aria-label="Ask about this video"
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
                   placeholder="Ask anything about this video…"
@@ -2176,6 +2094,7 @@ function VideoWorkspace({
               </div>
             </div>
             <div className="note-downloads">
+              <QuickNotesButton videoId={video.id} title={currentVideo.title} />
               <button
                 className="primary-btn"
                 onClick={() => runAction(() => downloadExport(video.id, 'transcript', 'pdf'))}
@@ -2192,7 +2111,16 @@ function VideoWorkspace({
               </button>
               <button
                 className="secondary-btn"
-                onClick={() => runAction(() => downloadExport(video.id, 'notes', 'pdf', notesLanguage))}
+                onClick={() =>
+                  runAction(async () => {
+                    try {
+                      await downloadExport(video.id, 'notes', 'pdf', notesLanguage)
+                    } catch (e: any) {
+                      if (![404, 409].includes(e.response?.status)) throw e
+                      setActiveTab('notes')
+                    }
+                  })
+                }
                 disabled={busy}
               >
                 Complete AI Lecture Notes PDF · {notesLanguage}
@@ -2304,10 +2232,10 @@ function StudyResult({ data, onSeek }: { data: any; onSeek: (time: number) => vo
                 ))}
               </ol>
             )}
-            {item.answer && (
+            {(item.answer || item.back) && (
               <details>
                 <summary>Reveal answer and explanation</summary>
-                <p>{item.answer}</p>
+                <p>{item.answer || item.back}</p>
                 {item.explanation && <p className="muted">{item.explanation}</p>}
               </details>
             )}

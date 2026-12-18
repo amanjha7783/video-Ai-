@@ -1,7 +1,7 @@
 """Scoped checkpoints keep a long CPU translation or note job resumable."""
 
-from hashlib import sha256
 import json
+from hashlib import sha256
 
 from app.models import GenerationDraft
 

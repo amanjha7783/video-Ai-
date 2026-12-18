@@ -1,9 +1,37 @@
 import json
 
 from app import main
-from app.models import GenerationDraft, TranscriptSegment
 from app.database import SessionLocal
+from app.models import GenerationDraft, TranscriptSegment
 from app.services import local_llm
+
+
+def test_remote_quota_uses_only_opted_in_cpu_fallback(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+    from fastapi import HTTPException
+
+    from app.services import llm
+
+    calls = []
+    def exhausted(**kwargs):
+        calls.append(kwargs)
+        error = RuntimeError("provider details")
+        error.status_code = 429
+        raise error
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=exhausted)))
+    monkeypatch.setattr(llm, "get_client", lambda: client)
+    monkeypatch.setattr(llm.settings, "llm_base_url", "https://example.invalid")
+    monkeypatch.setattr(local_llm, "available", lambda: True)
+    monkeypatch.setattr(local_llm, "complete", lambda *a, **kw: "offline")
+    with pytest.raises(HTTPException) as error:
+        llm.generate("instructions", "evidence")
+    assert error.value.status_code == 503 and "provider details" not in error.value.detail
+    monkeypatch.setattr(llm.settings, "llm_cpu_fallback", True)
+    assert llm.generate("instructions", "evidence") == "offline"
+    assert len(calls) == 2
 
 
 def test_endpoint_precedence_and_source_only_mode(lecture, monkeypatch):

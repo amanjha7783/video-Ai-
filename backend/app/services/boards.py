@@ -8,11 +8,11 @@ import io
 import logging
 import re
 import shutil
-import sys
-from pathlib import Path
 import subprocess
+import sys
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -56,18 +56,47 @@ def ssim(a, b):
     )
 
 
-def read_board(jpeg: bytes) -> str:
-    if settings.ocr_backend == "off":
-        return ""
-    if settings.ocr_backend == "tesserocr" or not shutil.which(settings.tesseract_cmd):
+class BoardReader:
+    """One OCR engine per extraction, never shared across jobs or threads."""
+
+    def __init__(self):
+        self.api = None
+        self.results = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.api is not None:
+            self.api.End()
+            self.api = None
+        self.results.clear()
+
+    def __call__(self, jpeg: bytes) -> str:
+        if settings.ocr_backend == "off":
+            return ""
+        key = hashlib.sha256(jpeg).digest()
+        if key not in self.results:
+            if len(self.results) >= 64:
+                self.results.pop(next(iter(self.results)))
+            if settings.ocr_backend == "tesserocr" or not shutil.which(settings.tesseract_cmd):
+                self.results[key] = self._native(jpeg)
+            else:
+                self.results[key] = _cli(jpeg)
+        return self.results[key]
+
+    def _native(self, jpeg):
         folder = Path(settings.tessdata_dir or Path(sys.prefix) / "tessdata")
         if not folder.is_dir():
             return ""
         try:
             from PIL import Image
-            from tesserocr import PyTessBaseAPI, PSM, RIL
+            from tesserocr import PSM, RIL, PyTessBaseAPI
 
-            with PyTessBaseAPI(path=str(folder), lang=settings.ocr_languages, psm=PSM.SPARSE_TEXT) as api:
+            if self.api is None:
+                self.api = PyTessBaseAPI(path=str(folder), lang=settings.ocr_languages, psm=PSM.SPARSE_TEXT)
+            api = self.api
+            try:
                 with Image.open(io.BytesIO(jpeg)) as image:
                     api.SetImage(image)
                     api.Recognize()
@@ -79,9 +108,20 @@ def read_board(jpeg: bytes) -> str:
                         if not it.Next(RIL.TEXTLINE):
                             break
                     return "\n".join(output).strip()[:6000]
+            finally:
+                api.Clear()
+                api.ClearAdaptiveClassifier()
         except (ImportError, RuntimeError, OSError):
             log.warning("tesserocr_unavailable")
             return ""
+
+
+def read_board(jpeg: bytes) -> str:
+    with BoardReader() as reader:
+        return reader(jpeg)
+
+
+def _cli(jpeg: bytes) -> str:
     try:
         run = subprocess.run(
             [settings.tesseract_cmd, "stdin", "stdout", "-l", settings.ocr_languages, "--psm", "11", "tsv"],
@@ -198,7 +238,8 @@ def changes(a, b):
 
 
 class BoardTracker:
-    def __init__(self, sensitivity, similarity, interval, dedupe=True):
+    def __init__(self, sensitivity, similarity, interval, dedupe=True, reader=read_board):
+        self.reader = reader
         self.sensitivity = sensitivity
         self.similarity = similarity
         self.interval = interval
@@ -214,12 +255,11 @@ class BoardTracker:
             return True
         if max(abs(a.color - b.color)) > 25 or (int(a.phash, 16) ^ int(b.phash, 16)).bit_count() > 14:
             return False
-        if a.text and b.text:
-            if (
-                formula_changed(a.text, b.text)
-                or SequenceMatcher(None, a.text, b.text).ratio() < self.similarity
-            ):
-                return False
+        if a.text and b.text and (
+            formula_changed(a.text, b.text)
+            or SequenceMatcher(None, a.text, b.text).ratio() < self.similarity
+        ):
+            return False
         if ssim(a.gray, b.gray) < self.similarity:
             return False
         return max(changes(a, b)) < max(7, int(self.sensitivity * 500))
@@ -231,7 +271,7 @@ class BoardTracker:
             return None
         if self.dedupe and any(s.digest == a.digest for s in self.seen):
             return None
-        a.text = a.text or read_board(a.jpeg)
+        a.text = a.text or self.reader(a.jpeg)
         if self.dedupe and any(self.similar(s, a) for s in self.seen):
             return None
         # Keep small descriptors for global repeat detection, never whole video frames.
@@ -281,8 +321,8 @@ class BoardTracker:
         # Only run this extra OCR comparison on localized, ambiguous changes.
         possible_edit = not scene and 2 <= lost < noise and 2 <= gained < 3 * noise
         if possible_edit and settings.ocr_backend != "off":
-            a.text = a.text or read_board(a.jpeg)
-            b.text = read_board(b.jpeg)
+            a.text = a.text or self.reader(a.jpeg)
+            b.text = self.reader(b.jpeg)
             if formula_changed(a.text, b.text):
                 lost = gained = noise
         if not scene and not self.blank and lost < noise:
