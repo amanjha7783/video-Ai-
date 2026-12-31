@@ -117,12 +117,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13'
+      # Public repository: fetch the exact event commit without credentials.
+      # Avoid runner-specific action-download failures on the native build jobs.
+      - name: Check out exact event commit
+        run: |
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Build production API and worker image
         run: docker build --pull -t videomind-release-check ./backend
       - name: Verify container CPU runtime and media tools
@@ -134,9 +137,10 @@ jobs:
       - name: Audit actual production image dependencies
         run: |
           set -o pipefail
-          python -m pip install pip-audit==2.10.1
-          docker run --rm --entrypoint python videomind-release-check -m pip list --format=json | python backend/audit_pins.py > "$RUNNER_TEMP/image-audit-pins.txt"
-          python -m pip_audit --strict --no-deps --disable-pip -r "$RUNNER_TEMP/image-audit-pins.txt" --progress-spinner off
+          python3 -m venv "$RUNNER_TEMP/image-audit-venv"
+          "$RUNNER_TEMP/image-audit-venv/bin/python" -m pip install pip-audit==2.10.1
+          docker run --rm --entrypoint python videomind-release-check -m pip list --format=json | python3 backend/audit_pins.py > "$RUNNER_TEMP/image-audit-pins.txt"
+          "$RUNNER_TEMP/image-audit-venv/bin/python" -m pip_audit --strict --no-deps --disable-pip -r "$RUNNER_TEMP/image-audit-pins.txt" --progress-spinner off
 
   publish:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_backend && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
