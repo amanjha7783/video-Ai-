@@ -1,6 +1,8 @@
 import axios from 'axios'
 
-export const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+const configuredApi = import.meta.env.VITE_API_URL
+// The laptop build serves the application and API from a single origin.
+export const API_URL = configuredApi === 'same-origin' ? window.location.origin : (configuredApi || 'http://localhost:8000')
 export const api = axios.create({ baseURL: `${API_URL}/api` })
 
 api.interceptors.request.use((config) => {
@@ -109,3 +111,4 @@ api.interceptors.response.use(
     return Promise.reject(error)
   },
 )
+

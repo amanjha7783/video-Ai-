@@ -70,6 +70,9 @@ For explanations, choose **AI Lecture Notes**, select the language (including Hi
 
 ## Windows setup
 
+For private, zero-hosting-cost laptop deployment, use the [automated laptop launcher](docs/laptop-hosting.md). It builds the UI, installs CPU dependencies and (optionally) the verified local Qwen model, and serves the application and API from a single loopback origin. Remote access is gated on the actual dependency audit.
+
+
 The verified development path uses Python 3.13, npm and FFmpeg with FFprobe on PATH. The older Python 3.11 beta on the original machine could not load PyTorch. Use a separate environment to preserve existing installations. First use downloads Whisper and multilingual MiniLM weights unless already cached.
 
 **Terminal 1** in PowerShell

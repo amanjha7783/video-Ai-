@@ -65,7 +65,9 @@ jobs:
       - name: Audit the resolved backend environment separately from the scanner
         run: |
           python -m pip install pip-audit==2.10.1
-          python -m pip_audit --path "$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" --progress-spinner off
+          set -o pipefail
+          .venv/bin/python -m pip list --format=json | .venv/bin/python audit_pins.py > "$RUNNER_TEMP/backend-audit-pins.txt"
+          python -m pip_audit --strict --no-deps --disable-pip -r "$RUNNER_TEMP/backend-audit-pins.txt" --progress-spinner off
 
   frontend:
     runs-on: ubuntu-24.04
@@ -107,9 +109,42 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" git --redact --no-banner .
 
+  production-image:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      # Public repository: fetch the exact event commit without credentials.
+      # Avoid runner-specific action-download failures on the native build jobs.
+      - name: Check out exact event commit
+        run: |
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build production API and worker image
+        run: docker build --pull -t videomind-release-check ./backend
+      - name: Verify container CPU runtime and media tools
+        run: |
+          docker run --rm --entrypoint python videomind-release-check -m pip check
+          docker run --rm --entrypoint python videomind-release-check -c "import torch, ctranslate2, cv2, app.main, app.worker; assert torch.version.cuda is None; assert 'int8' in ctranslate2.get_supported_compute_types('cpu')"
+          docker run --rm --entrypoint ffmpeg videomind-release-check -version
+          docker run --rm --entrypoint tesseract videomind-release-check --version
+      - name: Audit actual production image dependencies
+        run: |
+          set -o pipefail
+          python3 -m venv "$RUNNER_TEMP/image-audit-venv"
+          "$RUNNER_TEMP/image-audit-venv/bin/python" -m pip install pip-audit==2.10.1
+          docker run --rm --entrypoint python videomind-release-check -m pip list --format=json | python3 backend/audit_pins.py > "$RUNNER_TEMP/image-audit-pins.txt"
+          "$RUNNER_TEMP/image-audit-venv/bin/python" -m pip_audit --strict --no-deps --disable-pip -r "$RUNNER_TEMP/image-audit-pins.txt" --progress-spinner off
+
   publish:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_backend && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: [backend, frontend, checks]
+    needs: [backend, frontend, checks, production-image]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
